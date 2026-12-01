@@ -208,6 +208,24 @@ async def attestation_challenge_loop(hub: ProviderHub):
             await asyncio.sleep(60)
 
 
+PAID_EXPIRY_INTERVAL = 5.0
+
+
+async def paid_expiry_loop(requests):
+    """Release paid holds past their deadline while the coordinator runs (OPS-013).
+
+    Every replica can run it: rows are claimed with SKIP LOCKED.
+    """
+    while True:
+        try:
+            released = await asyncio.to_thread(requests.wallet.expire)
+            if released:
+                logger.warning(f"Released {len(released)} expired paid hold(s)")
+        except Exception as e:
+            logger.error(f"Paid hold expiry failed: {e}")
+        await asyncio.sleep(PAID_EXPIRY_INTERVAL)
+
+
 def create_app() -> FastAPI:
     if is_production() and not os.environ.get("IE_JWT_SECRET"):
         raise RuntimeError("IE_JWT_SECRET must be set when IE_ENV=prod (sessions would not survive restarts)")
@@ -230,6 +248,8 @@ def create_app() -> FastAPI:
         app.state.ticker_cache = ticker_cache
         ticker_task = asyncio.create_task(ticker_cache.run(ticker_repo)) if ticker_repo else None
         outcome_task = asyncio.create_task(outcome_cleanup_loop())
+        expiry_task = (asyncio.create_task(paid_expiry_loop(services.requests))
+                       if services.requests is not None else None)
         country_task = asyncio.create_task(country_cleanup_loop())
         # Start attestation challenge background task
         task = asyncio.create_task(attestation_challenge_loop(hub))
@@ -254,6 +274,13 @@ def create_app() -> FastAPI:
             await outcome_task
         except asyncio.CancelledError:
             pass
+        if expiry_task is not None:
+            expiry_task.cancel()
+            try:
+                await expiry_task
+            except asyncio.CancelledError:
+                pass
+            services.requests.wallet.close()
         country_task.cancel()
         try:
             await country_task

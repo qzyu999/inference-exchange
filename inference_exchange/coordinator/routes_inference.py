@@ -278,6 +278,19 @@ async def chat_completions(request: ChatCompletionRequest, raw_request: Request)
 
     country_token = consumer_country.set(trusted_country(raw_request.headers))
     try:
+        from .context import current
+        services = current()
+        if services.requests is not None:  # the paid path (#297 slice 5)
+            from .paid.route import paid_chat
+            key = raw_request.headers.get("idempotency-key", "").strip() or None
+            if key is not None and len(key) > 255:
+                return JSONResponse({"error": {"message": "Idempotency-Key is at most 255 characters.",
+                                               "type": "invalid_request", "code": "invalid_request"}},
+                                    status_code=400)
+            caller_country = consumer_country.get()
+            return await run_guarded(consumer_id, lambda: paid_chat(
+                request, consumer_id, services, idempotency_key=key,
+                after_commit=_telemetry(request, consumer_id, caller_country)))
         return await run_guarded(consumer_id, lambda: _route_and_dispatch(request, consumer_id))
     finally:
         consumer_country.reset(country_token)
@@ -300,6 +313,54 @@ def _build_inference_request(request: ChatCompletionRequest, request_id: str, pr
         encrypted_body=encrypted_body, max_tokens=request.max_tokens,
         temperature=request.temperature, stream=request.stream,
     )
+
+
+def _telemetry(request: ChatCompletionRequest, consumer_id: str, caller_country):
+    """Runs after the paid outcome commits. Nothing here can change a charge (MUSE-054)."""
+    started = time.time()
+
+    def after_commit(outcome, provider, admitted):
+        elapsed = time.time() - started
+        reputation = get_reputation_tracker()
+        if outcome.phase == "charged":
+            tokens = outcome.usage.completion_tokens if outcome.usage else 0
+            reputation.record_success(provider.provider_id, tokens=tokens, latency_ms=int(elapsed * 1000))
+            if outcome.usage and tokens > 0 and elapsed > 0:
+                get_tps_tracker().record_request(provider_id=provider.provider_id, model=request.model,
+                                                 tokens=tokens, seconds=elapsed, hardware=provider.capabilities.hardware)
+            current_activity().record(getattr(provider, "network_country", None), caller_country,
+                                      consumer_id, admitted.request_id)
+        elif outcome.error == "provider_timeout":
+            reputation.record_timeout(provider.provider_id)
+        elif outcome.error == "provider_disconnected":
+            reputation.record_disconnect(provider.provider_id)
+        elif outcome.phase == "released":
+            reputation.record_error(provider.provider_id)
+        bus = get_event_bus()
+        if bus is not None:
+            bus.publish({"type": "billing" if outcome.phase == "charged" else "request_released",
+                         "request_id": admitted.request_id, "consumer_id": consumer_id,
+                         "provider_id": provider.provider_id, "provider_name": provider.name,
+                         "model": request.model, "cost_usd": outcome.charge / 1_000_000,
+                         "trust_level": provider.capabilities.trust_level.value})
+
+    return after_commit
+
+
+@router.get("/v1/requests/{request_id}")
+async def get_paid_request(request_id: str, raw_request: Request):
+    """Owner-scoped outcome and receipt of a paid request (BILL-026). Never the completion."""
+    from fastapi.responses import JSONResponse
+
+    from .context import current
+    from .routes_auth import resolve_private_caller
+    consumer_id = resolve_private_caller(raw_request)
+    svc = current().requests
+    found = svc.lookup(request_id, consumer_id) if svc is not None and len(request_id) <= 64 else None
+    if found is None:
+        return JSONResponse({"error": {"message": "No such request.", "type": "not_found", "code": "not_found"}},
+                            status_code=404)
+    return found
 
 
 async def _route_and_dispatch(request: ChatCompletionRequest, consumer_id: str):

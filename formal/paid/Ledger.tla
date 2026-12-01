@@ -68,6 +68,19 @@ Settle(r, c) ==
      /\ revenue' = revenue + amt
      /\ UNCHANGED hold
 
+\* Wallet.resize: a retry on another route replaces the hold in one step. The
+\* request's own allocation counts as free; the new hold is drawn sponsored first.
+Resize(r, amt) ==
+  LET a == Owner(r)
+      freeS == Free(a, "S") + alloc[r]["S"]
+      freeP == Free(a, "P") + alloc[r]["P"]
+      s == Min(amt, freeS)
+  IN /\ state[r] = "held"
+     /\ freeS + freeP >= amt
+     /\ alloc' = [alloc EXCEPT ![r] = [k \in Kinds |-> IF k = "S" THEN s ELSE amt - s]]
+     /\ hold' = [hold EXCEPT ![r] = amt]
+     /\ UNCHANGED <<remaining, state, debit, revenue>>
+
 \* Wallet.release: a held hold ends without a charge.
 Release(r) ==
   /\ state[r] = "held"
@@ -76,7 +89,7 @@ Release(r) ==
   /\ UNCHANGED <<remaining, hold, debit, revenue>>
 
 Next == \E r \in Requests :
-          \/ \E amt \in 1..MaxHold : Reserve(r, amt)
+          \/ \E amt \in 1..MaxHold : Reserve(r, amt) \/ Resize(r, amt)
           \/ \E c \in 0..MaxHold + 1 : Settle(r, c)
           \/ Release(r)
 

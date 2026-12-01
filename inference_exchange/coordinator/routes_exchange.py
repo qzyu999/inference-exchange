@@ -135,6 +135,25 @@ async def get_balance(request: Request):
     consumer_id = resolve_private_caller(request)
 
     account = billing.get_or_create_consumer(consumer_id)
+    from .context import current
+    paid = current().requests
+    if paid is not None:
+        # On the paid path the wallet is the balance (decision 0009); the legacy
+        # columns would show a balance that no longer changes.
+        paid.ensure_account(consumer_id)
+        w = paid.wallet.balances(consumer_id)
+        return {
+            "consumer_id": consumer_id,
+            "mode": paid.mode,
+            "balance_usd": round(w["available"] / 1_000_000, 6),
+            "total_spent_usd": round(paid.wallet.spent(consumer_id) / 1_000_000, 6),
+            "held_usd": round(w["held"] / 1_000_000, 6),
+            "sponsored_usd": round(w["sponsored"] / 1_000_000, 6),
+            "paid_usd": round(w["paid"] / 1_000_000, 6),
+            "refundable_usd": round(w["refundable"] / 1_000_000, 6),
+            "requests_made": account["requests_made"] if isinstance(account, dict) else 0,
+            "tokens_consumed": account["tokens_consumed"] if isinstance(account, dict) else 0,
+        }
     if isinstance(account, dict):
         return {
             "consumer_id": consumer_id,

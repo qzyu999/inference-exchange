@@ -269,3 +269,76 @@ class WalletMachine(RuleBasedStateMachine):
 TestWalletMachine = WalletMachine.TestCase
 TestWalletMachine.settings = settings(max_examples=25, stateful_step_count=30, deadline=None,
                                       suppress_health_check=[HealthCheck.too_slow])
+
+
+# --- Resize (Ledger.tla Resize; fallback to a dearer route) -----------------
+
+def test_resize_counts_its_own_hold_as_free(wallet):
+    acct = funded(wallet, paid=150)
+    wallet.reserve("r1", acct, 100, mode="test")
+    wallet.resize("r1", 150)
+    assert wallet.balances(acct) == {"sponsored": 0, "paid": 150, "held": 150, "available": 0, "refundable": 0}
+    assert wallet.check_invariants() == []
+
+
+def test_resize_without_funds_keeps_the_old_hold(wallet):
+    acct = funded(wallet, paid=150)
+    wallet.reserve("r1", acct, 100, mode="test")
+    with pytest.raises(InsufficientFunds):
+        wallet.resize("r1", 151)
+    assert wallet.balances(acct)["held"] == 100
+    assert wallet.check_invariants() == []
+
+
+def test_resize_of_a_finished_request_is_refused(wallet):
+    acct = funded(wallet, paid=150)
+    wallet.reserve("r1", acct, 100, mode="test")
+    wallet.settle("r1", 10)
+    with pytest.raises(WalletError, match="not held"):
+        wallet.resize("r1", 50)
+
+
+# --- Request metadata: idempotency and lookup (BILL-026) --------------------
+
+def test_idempotency_key_is_unique_per_account(wallet):
+    acct = funded(wallet, paid=500)
+    wallet.reserve("r1", acct, 100, mode="test", idempotency_key="k1", body_hash="h1")
+    assert wallet.find_by_key(acct, "k1") == {"request_id": "r1", "body_hash": "h1", "phase": "held"}
+    with pytest.raises(WalletError, match="idempotency"):
+        wallet.reserve("r2", acct, 100, mode="test", idempotency_key="k1", body_hash="h1")
+    assert wallet.balances(acct)["held"] == 100
+
+
+def test_receipt_records_usage_and_charge(wallet):
+    acct = funded(wallet, paid=500)
+    wallet.reserve("r1", acct, 100, mode="test")
+    wallet.settle("r1", 40, receipt={"prompt_tokens": 3, "completion_tokens": 7})
+    receipt = wallet.receipt("r1")
+    assert receipt["phase"] == "charged" and receipt["charge_micro"] == 40
+    assert receipt["usage"] == {"prompt_tokens": 3, "completion_tokens": 7}
+    assert receipt["account_id"] == acct
+
+
+# --- Reconciliation items (BILL-017, BILL-023) -------------------------------
+
+def test_release_with_a_reason_records_a_reconciliation_item(wallet):
+    acct = funded(wallet, paid=500)
+    wallet.reserve("r1", acct, 100, mode="test")
+    assert wallet.release("r1", reason="upstream_usage_invalid:negative") is True
+    items = wallet.reconciliation_items()
+    assert [(i["request_id"], i["reason"], i["status"]) for i in items] == [
+        ("r1", "upstream_usage_invalid:negative", "open")]
+    assert wallet.release("r1", reason="again") is False  # no second item
+    assert len(wallet.reconciliation_items()) == 1
+
+
+# --- Expiry (OPS-013) ---------------------------------------------------------
+
+def test_expire_releases_only_holds_past_their_deadline(wallet):
+    acct = funded(wallet, paid=500)
+    wallet.reserve("old", acct, 100, mode="test", deadline_at=1.0)
+    wallet.reserve("new", acct, 100, mode="test", deadline_at=10**12)
+    assert wallet.expire(now=2.0) == ["old"]
+    assert wallet.request_state("old") == "released" and wallet.request_state("new") == "held"
+    assert wallet.expire(now=2.0) == []
+    assert [i["reason"] for i in wallet.reconciliation_items()] == ["deadline_exceeded"]

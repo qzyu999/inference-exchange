@@ -285,10 +285,31 @@ CREATE CONSTRAINT TRIGGER postings_sum_to_zero AFTER INSERT ON postings
     DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION postings_balance();
 """
 
+# Version 3: request metadata the lifecycle needs (design §8.5, BILL-017/023/026, OPS-013).
+REQUESTS = """
+ALTER TABLE paid_requests
+    ADD COLUMN idempotency_key TEXT,
+    ADD COLUMN body_hash TEXT,
+    ADD COLUMN deadline_at DOUBLE PRECISION,
+    ADD COLUMN receipt TEXT;
+CREATE UNIQUE INDEX paid_requests_idempotency
+    ON paid_requests (account_id, idempotency_key) WHERE idempotency_key IS NOT NULL;
+CREATE INDEX paid_requests_live_deadline ON paid_requests (deadline_at) WHERE phase = 'held';
+
+CREATE TABLE reconciliation_items (
+    request_id TEXT PRIMARY KEY REFERENCES paid_requests (request_id),
+    reason TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'resolved')),
+    created_at DOUBLE PRECISION NOT NULL,
+    resolved_at DOUBLE PRECISION
+);
+"""
+
 MIGRATIONS: list[tuple[int, str, str]] = [
     (1, "baseline from the SQLite store", BASELINE),
     (2, "request_outcomes.coordinator_id", "ALTER TABLE request_outcomes ADD COLUMN coordinator_id TEXT"),
     (3, "paid-path ledger: postings, lots, holds", LEDGER),
+    (4, "paid request metadata and reconciliation items", REQUESTS),
 ]
 
 # Tables in foreign-key order, for copies and checks.

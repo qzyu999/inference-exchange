@@ -43,6 +43,9 @@ class Services:
     metrics: Metrics
     price_collector: Any = None
     auth_attempts: dict[str, list[float]] = field(default_factory=dict)
+    # The paid path (#297 slice 5). None on SQLite: requests use the legacy
+    # post-pay path until the database moves to PostgreSQL (decision 0008).
+    requests: Any = None
 
 
 def build_services(store: Store | None = None) -> Services:
@@ -67,6 +70,17 @@ def build_services(store: Store | None = None) -> Services:
     )
     services.price_collector = PriceCollector(store=store)
     services.hub.reputation_fn = services.reputation.get_score
+    if store.backend == "postgres":
+        from .paid.requests import RequestService
+        from .paid.wallet import Wallet
+
+        def legacy_balance(account_id: str) -> int | None:
+            account = store.get_account(account_id)
+            return account["balance_micro"] if account else None
+
+        # Simulated alpha credit is test mode (decision 0010). Live mode starts with a payment rail.
+        services.requests = RequestService(Wallet(store.database_url), mode="test",
+                                           legacy_balance=legacy_balance)
     return services
 
 
