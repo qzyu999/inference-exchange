@@ -73,8 +73,11 @@ MUST: If a provider fails, the system can try a different provider. The new prov
 
 MUST NOT: The system sends a request to an external provider, unless the consumer opts in for that request.
 
+Note: Hosted vendors resold by IE (decisions 0011 and 0012) need `ocip_allow_external: true` and count as trust `open`. Client-side routing with the user's own key (#67) is not built yet.
+
 - Principle: P1, P5
-- Status: not-implemented
+- Status: partial
+- Verified by: tests/test_vendor_route_e2e.py::test_without_consent_the_vendor_is_never_called, tests/test_vendor_route_e2e.py::test_a_trust_minimum_above_open_never_reaches_a_vendor
 - Issue: #67
 
 ### ROUTE-010: Fail fast when no provider can match

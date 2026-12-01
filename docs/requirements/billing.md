@@ -239,8 +239,11 @@ MUST: A refund or other external money effect starts only from a committed outbo
 
 MUST: The attempt row commits before the vendor call. Each vendor attempt that is not settled or definitely rejected gets a reconciliation item, also after a restart. The system never sends the same inference call again.
 
+Note: Matching each item to the vendor's usage export is the reconciler (slice 8).
+
 - Principle: P7
-- Status: not-implemented
+- Status: implemented
+- Verified by: tests/test_vendor_registry.py::test_attempt_is_recorded_before_the_call_and_unresolved_ones_are_reconciled, tests/test_vendor_registry.py::test_a_fallback_is_a_new_attempt_never_a_replay, tests/test_vendor_route_e2e.py::test_a_vendor_timeout_is_free_to_the_customer_and_tracked_as_possible_cost, tests/test_vendor_route_e2e.py::test_a_vendor_429_is_free_and_leaves_no_cost_item, tests/test_vendor_route_e2e.py::test_a_dropped_vendor_stream_is_free_and_tracked
 - Issue: #313
 
 ### BILL-024: Limits are settings
@@ -249,8 +252,11 @@ MUST: The vendor daily spend cap, the account balance and daily spend cap, and t
 
 Note: Alpha defaults are a vendor cap of $10 a day, an account cap of $20 and an absorbed-cost cap of $5 a day across the platform.
 
+Note: The vendor cap is enforced on every vendor call and modelled by `formal/paid/VendorCap.tla`. The account balance cap is enforced when payments arrive (slice 7). The absorbed-cost cap is recorded here and enforced on interruption charges in slice 7.
+
 - Principle: P7
-- Status: not-implemented
+- Status: partial
+- Verified by: tests/test_vendor_registry.py::test_limits_have_alpha_defaults_and_every_change_is_audited, tests/test_vendor_registry.py::test_vendor_cap_counts_pending_exposure, tests/test_vendor_registry.py::test_vendor_cap_holds_under_concurrency, tests/test_vendor_registry.py::test_absorbed_cost_cap_is_platform_wide, tests/test_vendor_route_e2e.py::test_the_vendor_daily_cap_refuses_before_any_hold_or_call, tests/test_vendor_route_e2e.py::test_admin_can_read_and_change_limits_with_an_audit_row
 - Issue: #297
 
 ### BILL-025: Live and test money never mix

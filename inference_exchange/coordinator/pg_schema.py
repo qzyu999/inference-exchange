@@ -309,11 +309,84 @@ CREATE TABLE reconciliation_items (
 );
 """
 
+# Version 4: vendors, attempts and limits (decision 0011, BILL-023, BILL-024).
+# A vendor row names the environment variable that holds its key, never the key.
+VENDORS = """
+CREATE TABLE vendors (
+    vendor_id TEXT PRIMARY KEY,
+    display_name TEXT NOT NULL,
+    transport TEXT NOT NULL CHECK (transport IN ('openai_compatible')),
+    base_url TEXT NOT NULL,
+    secret_env TEXT NOT NULL CHECK (secret_env ~ '^IE_VENDOR_[A-Z0-9_]+_KEY$'),
+    approved BOOLEAN NOT NULL DEFAULT FALSE,
+    max_concurrent INTEGER NOT NULL DEFAULT 4 CHECK (max_concurrent > 0),
+    timeout_seconds DOUBLE PRECISION NOT NULL DEFAULT 120 CHECK (timeout_seconds > 0),
+    contract_passed_at DOUBLE PRECISION,
+    created_at DOUBLE PRECISION NOT NULL
+);
+
+CREATE TABLE vendor_routes (
+    vendor_id TEXT NOT NULL REFERENCES vendors (vendor_id),
+    model TEXT NOT NULL,
+    vendor_model TEXT NOT NULL,
+    precision TEXT NOT NULL DEFAULT '',
+    price_input TEXT NOT NULL,
+    price_output TEXT NOT NULL,
+    price_cache TEXT NOT NULL DEFAULT '0',
+    enabled BOOLEAN NOT NULL DEFAULT TRUE,
+    PRIMARY KEY (vendor_id, model)
+);
+
+-- One row per upstream attempt, written before the call (BILL-023).
+CREATE TABLE attempts (
+    request_id TEXT NOT NULL REFERENCES paid_requests (request_id),
+    attempt_no INTEGER NOT NULL CHECK (attempt_no > 0),
+    supply TEXT NOT NULL CHECK (supply IN ('vendor', 'provider')),
+    route_id TEXT NOT NULL,
+    hold_micro BIGINT NOT NULL CHECK (hold_micro > 0),
+    dispatch TEXT NOT NULL DEFAULT 'intent' CHECK (dispatch IN ('intent', 'accepted', 'final')),
+    result TEXT,
+    created_at DOUBLE PRECISION NOT NULL,
+    finished_at DOUBLE PRECISION,
+    PRIMARY KEY (request_id, attempt_no)
+);
+CREATE INDEX attempts_vendor_open ON attempts (route_id, created_at) WHERE supply = 'vendor';
+
+ALTER TABLE reconciliation_items ADD COLUMN attempt_no INTEGER;
+
+CREATE TABLE limits (
+    name TEXT NOT NULL,
+    mode TEXT NOT NULL CHECK (mode IN ('live', 'test')),
+    value_micro BIGINT NOT NULL CHECK (value_micro >= 0),
+    PRIMARY KEY (name, mode)
+);
+-- Cost IE takes on without charging a customer (BILL-024 absorbed-cost cap).
+CREATE TABLE absorbed_costs (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    mode TEXT NOT NULL CHECK (mode IN ('live', 'test')),
+    amount_micro BIGINT NOT NULL CHECK (amount_micro > 0),
+    request_id TEXT,
+    reason TEXT NOT NULL,
+    at DOUBLE PRECISION NOT NULL
+);
+CREATE INDEX absorbed_costs_day ON absorbed_costs (mode, at);
+CREATE TABLE limit_changes (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    name TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    old_micro BIGINT,
+    new_micro BIGINT NOT NULL,
+    actor TEXT NOT NULL,
+    at DOUBLE PRECISION NOT NULL
+);
+"""
+
 MIGRATIONS: list[tuple[int, str, str]] = [
     (1, "baseline from the SQLite store", BASELINE),
     (2, "request_outcomes.coordinator_id", "ALTER TABLE request_outcomes ADD COLUMN coordinator_id TEXT"),
     (3, "paid-path ledger: postings, lots, holds", LEDGER),
     (4, "paid request metadata and reconciliation items", REQUESTS),
+    (5, "vendors, upstream attempts and limits", VENDORS),
 ]
 
 # Tables in foreign-key order, for copies and checks.

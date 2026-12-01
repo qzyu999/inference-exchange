@@ -96,10 +96,19 @@ async def paid_chat(request, consumer_id: str, services, *, idempotency_key: str
     )
     reserved = False
     if provider is None:
+        # D11 node_preferred: IE providers first; a vendor only with consent (ROUTE-009).
+        vendor = services.vendors.choose(request) if services.vendors is not None else None
+        if vendor is not None:
+            return await _vendor_chat(request, consumer_id, services, vendor,
+                                      idempotency_key=idempotency_key, after_commit=after_commit)
         no_match = hub.explain_no_match(request.model, min_confidence=request.ocip_min_confidence,
                                         max_price=request.ocip_max_price)
         if no_match:  # ROUTE-010: no provider could ever serve it, so fail now
-            return error_response(503, no_match["code"], no_match["message"])
+            code, message = no_match["code"], no_match["message"]
+            hint = services.vendors.consent_hint(request) if services.vendors is not None else None
+            if hint:
+                code, message = "no_provider_available", hint
+            return error_response(503, code, message)
         provider = await _wait_in_queue(hub, request, messages)  # compatible providers are busy
         if isinstance(provider, JSONResponse):
             return provider
@@ -178,9 +187,64 @@ async def _wait_in_queue(hub, request, messages):
     return pending.provider
 
 
-def _principal(provider) -> str:
-    """The stable billing principal the provider's earning goes to (BILL-010)."""
+def _principal(provider) -> str | None:
+    """The stable billing principal an IE provider's earning goes to (BILL-010). A vendor has none."""
+    if isinstance(provider, _VendorRoute):
+        return None
     return provider.billing_account_id or provider.provider_id
+
+
+async def _vendor_chat(request, consumer_id, services, offer, *, idempotency_key, after_commit):
+    """One request on a hosted vendor. The attempt commits before the call (BILL-023)."""
+    from ..supply.vendors import dispatch
+    from .limits import CapExceeded
+
+    svc, vendors = services.requests, services.vendors
+    messages = [m.model_dump() for m in request.messages]
+    request_id = str(uuid.uuid4())
+    admitted = svc.admit(request_id=request_id, account_id=consumer_id, messages=messages,
+                         max_tokens=request.max_tokens, rates=offer.rates,
+                         idempotency_key=idempotency_key, body=request.model_dump())
+    if isinstance(admitted, Refused):
+        return error_response(admitted.status, admitted.code, admitted.message,
+                              admitted.request_id, admitted.receipt)
+    svc.wallet.describe(request_id, route_name=offer.display_name, model=request.model)
+    try:
+        attempt_no = vendors.limits.admit_vendor_attempt(request_id, offer.vendor_id, admitted.hold, mode=svc.mode)
+    except CapExceeded as exc:
+        svc.on_failure(admitted, "vendor_cap_reached")
+        return error_response(503, "vendor_cap_reached", str(exc), request_id)
+
+    queue, run = dispatch.start(request_id=request_id, offer=offer, attempt_no=attempt_no, messages=messages,
+                                max_tokens=request.max_tokens, temperature=request.temperature,
+                                stream=request.stream, wallet=svc.wallet, breaker=vendors.breaker)
+    route = _VendorRoute(offer, run, vendors)
+    if request.stream:
+        return await _stream(request, request_id, admitted, route, queue, route, svc, after_commit)
+    return await _collect(request, request_id, admitted, route, queue, route, svc, after_commit)
+
+
+class _VendorRoute:
+    """Gives a vendor attempt the provider and hub interface the route reads.
+
+    The route ends a request through RequestService; this object decides what a
+    vendor failure means for cost: a definite rejection is free, anything else
+    is a possible upstream cost (BILL-023).
+    """
+
+    def __init__(self, offer, run, vendors):
+        from types import SimpleNamespace
+        self.offer, self.run, self.vendors = offer, run, vendors
+        self.provider_id = f"vendor:{offer.vendor_id}"
+        self.name = offer.display_name
+        self.network_country = None
+        self.capabilities = SimpleNamespace(trust_level=SimpleNamespace(value="external"), hardware="hosted")
+
+    async def cancel(self, request_id):
+        self.run.cancel()
+
+    def possible_cost(self) -> bool:
+        return self.run.rejected_status is None
 
 
 def _safe(after_commit, *args):
@@ -198,17 +262,17 @@ async def _collect(request, request_id, admitted, provider, queue, hub, svc, aft
             try:
                 msg = await asyncio.wait_for(queue.get(), timeout=PROVIDER_FRAME_TIMEOUT)
             except asyncio.TimeoutError:
-                outcome = svc.on_failure(admitted, "provider_timeout")
+                outcome = _failed(svc, admitted, "provider_timeout", provider)
                 break
             if isinstance(msg, InferenceResponseChunk):
                 tokens.append(msg.token)
             elif isinstance(msg, InferenceDone):
                 outcome = svc.on_done(admitted, _usage_dict(msg), provider=_principal(provider))
             elif isinstance(msg, InferenceError):
-                outcome = svc.on_failure(admitted, msg.error)
+                outcome = _failed(svc, admitted, msg.error, provider)
     except BaseException:
         # The client left before a result: nothing was delivered, so nothing is owed.
-        svc.on_failure(admitted, "client_disconnected")
+        _failed(svc, admitted, "client_disconnected", provider)
         raise
     finally:
         await hub.cancel(request_id)
@@ -216,8 +280,11 @@ async def _collect(request, request_id, admitted, provider, queue, hub, svc, aft
     headers = {"X-IE-Request-Id": request_id}
     if outcome.phase != "charged":
         code = outcome.error or "request_failed"
-        status = {"provider_timeout": 504, "upstream_usage_invalid": 502}.get(code, 502)
+        status = {"provider_timeout": 504, "vendor_timeout": 504, "upstream_usage_invalid": 502,
+                  "vendor_rejected": 503}.get(code, 502)
         _safe(after_commit, outcome, provider, admitted)
+        if code == "upstream_usage_missing":
+            code = "upstream_usage_invalid"
         return error_response(status, code, "The provider did not complete the request. You were not charged."
                               if code != "upstream_usage_invalid" else
                               "The provider reported invalid usage. You were not charged.", request_id)
@@ -229,7 +296,24 @@ async def _collect(request, request_id, admitted, provider, queue, hub, svc, aft
                      "finish_reason": "stop"}],
         "usage": _usage_out(outcome),
         "ie_receipt": _receipt(request_id, outcome, admitted),
-    }, headers=headers)
+    }, headers={**headers, **_route_headers(provider)})
+
+
+def _route_headers(provider) -> dict:
+    if isinstance(provider, _VendorRoute):
+        return {"X-OCIP-Route": provider.provider_id, "X-OCIP-Trust-Level": "external"}
+    return {"X-OCIP-Route": f"provider:{provider.provider_id}",
+            "X-OCIP-Trust-Level": provider.capabilities.trust_level.value}
+
+
+def _failed(svc, admitted, error, provider) -> Outcome:
+    if error == "upstream_usage_missing":
+        # The vendor finished but sent no usage: release and record it, like invalid usage.
+        released = svc.wallet.release(admitted.request_id, reason="upstream_usage_invalid:missing")
+        return Outcome("released" if released else "already_finished", error="upstream_usage_invalid")
+    if isinstance(provider, _VendorRoute):
+        return svc.on_failure(admitted, error, possible_upstream_cost=provider.possible_cost())
+    return svc.on_failure(admitted, error)
 
 
 async def _stream(request, request_id, admitted, provider, queue, hub, svc, after_commit):
@@ -249,7 +333,7 @@ async def _stream(request, request_id, admitted, provider, queue, hub, svc, afte
                 try:
                     msg = await asyncio.wait_for(queue.get(), timeout=PROVIDER_FRAME_TIMEOUT)
                 except asyncio.TimeoutError:
-                    outcome = svc.on_failure(admitted, "provider_timeout")
+                    outcome = _failed(svc, admitted, "provider_timeout", provider)
                     break
                 if isinstance(msg, InferenceResponseChunk):
                     if msg.token:
@@ -258,7 +342,7 @@ async def _stream(request, request_id, admitted, provider, queue, hub, svc, afte
                 elif isinstance(msg, InferenceDone):
                     outcome = svc.on_done(admitted, _usage_dict(msg), provider=_principal(provider))
                 elif isinstance(msg, InferenceError):
-                    outcome = svc.on_failure(admitted, msg.error)
+                    outcome = _failed(svc, admitted, msg.error, provider)
             if outcome.phase == "charged":
                 # The settlement committed first; then the receipt, then [DONE] (design §8.5).
                 yield chunk({}, "stop")
@@ -282,5 +366,5 @@ async def _stream(request, request_id, admitted, provider, queue, hub, svc, afte
 
     return StreamingResponse(body(), media_type="text/event-stream", headers={
         "Cache-Control": "no-cache", "Connection": "keep-alive", "X-IE-Request-Id": request_id,
-        "X-OCIP-Provider": provider.name, "X-OCIP-Trust-Level": provider.capabilities.trust_level.value,
+        "X-OCIP-Provider": provider.name, **_route_headers(provider),
     })

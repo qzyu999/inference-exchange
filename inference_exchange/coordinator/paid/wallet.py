@@ -320,7 +320,7 @@ class Wallet:
                                        (provider, request_id))
             return Settled(charged=amount, excess=excess)
 
-    def release(self, request_id: str, *, reason: str | None = None) -> bool:
+    def release(self, request_id: str, *, reason: str | None = None, attempt_no: int | None = None) -> bool:
         """End a hold with no charge (Ledger.tla Release). False if it was not held.
 
         A `reason` records a reconciliation item in the same transaction, for a
@@ -339,9 +339,36 @@ class Wallet:
             self._conn.execute("DELETE FROM hold_allocations WHERE request_id = %s", (request_id,))
             if reason:
                 self._conn.execute(
-                    "INSERT INTO reconciliation_items (request_id, reason, created_at) VALUES (%s, %s, %s) "
-                    "ON CONFLICT (request_id) DO NOTHING", (request_id, reason[:200], time.time()))
+                    "INSERT INTO reconciliation_items (request_id, reason, attempt_no, created_at) "
+                    "VALUES (%s, %s, %s, %s) ON CONFLICT (request_id) DO NOTHING",
+                    (request_id, reason[:200], attempt_no, time.time()))
             return True
+
+    # --- upstream attempts (BILL-023) --------------------------------------------
+
+    def begin_attempt(self, request_id: str, *, supply: str, route_id: str, hold_micro: int | None = None) -> int:
+        """Record an attempt before the upstream call. A fallback is a new number, never a replay."""
+        with self._tx():
+            req = self._conn.execute(
+                "SELECT hold_micro FROM paid_requests WHERE request_id = %s AND phase = 'held' FOR UPDATE",
+                (request_id,)).fetchone()
+            if req is None:
+                raise WalletError(f"request {request_id} is not held")
+            n = self._conn.execute("SELECT COALESCE(MAX(attempt_no), 0) + 1 AS n FROM attempts WHERE request_id = %s",
+                                   (request_id,)).fetchone()["n"]
+            self._conn.execute(
+                "INSERT INTO attempts (request_id, attempt_no, supply, route_id, hold_micro, created_at) "
+                "VALUES (%s, %s, %s, %s, %s, %s)",
+                (request_id, n, supply, route_id, hold_micro or req["hold_micro"], time.time()))
+            return n
+
+    def mark_attempt(self, request_id: str, attempt_no: int, *, dispatch: str, result: str | None = None) -> None:
+        with self._tx():
+            self._conn.execute(
+                "UPDATE attempts SET dispatch = %s, result = COALESCE(%s, result), "
+                "finished_at = CASE WHEN %s = 'final' THEN %s ELSE finished_at END "
+                "WHERE request_id = %s AND attempt_no = %s",
+                (dispatch, result, dispatch, time.time(), request_id, attempt_no))
 
     def expire(self, *, now: float | None = None, limit: int = 100) -> list[str]:
         """Release held requests past their deadline (OPS-013). Safe on every replica."""

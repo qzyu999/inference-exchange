@@ -359,3 +359,57 @@ async def get_signups(request: Request):
     if not is_admin_request(request):
         return admin_required_response()
     return get_store().signup_analytics()
+
+
+# --- Limits and vendors (#297 slice 6, BILL-024, decision 0011) ---
+
+
+class LimitUpdate(BaseModel):
+    name: str
+    value_micro: int = Field(ge=0)
+    mode: str = "test"
+
+
+def _paid_services():
+    from .context import current
+    return current().vendors
+
+
+@router.get("/v1/admin/limits")
+async def get_limits(request: Request, mode: str = "test"):
+    if not is_admin_request(request):
+        return admin_required_response()
+    vendors = _paid_services()
+    if vendors is None:
+        return JSONResponse({"error": "Limits need the PostgreSQL paid path"}, status_code=409)
+    return {"mode": mode, "limits": vendors.limits.all(mode), "changes": vendors.limits.changes()[-50:]}
+
+
+@router.post("/v1/admin/limits")
+async def set_limit(body: LimitUpdate, request: Request):
+    if not is_admin_request(request):
+        return admin_required_response()
+    vendors = _paid_services()
+    if vendors is None:
+        return JSONResponse({"error": "Limits need the PostgreSQL paid path"}, status_code=409)
+    if body.mode not in ("live", "test"):
+        return JSONResponse({"error": "mode must be live or test"}, status_code=400)
+    try:
+        vendors.limits.set(body.name, body.mode, body.value_micro, actor=_admin_actor(request))
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    return {"mode": body.mode, "limits": vendors.limits.all(body.mode), "changes": vendors.limits.changes()[-50:]}
+
+
+@router.get("/v1/admin/vendors")
+async def list_vendors(request: Request):
+    """Vendor configuration. A key's presence is shown; its value never is."""
+    if not is_admin_request(request):
+        return admin_required_response()
+    vendors = _paid_services()
+    if vendors is None:
+        return {"vendors": []}
+    rows = vendors.registry.list_vendors()
+    for row in rows:
+        row["breaker_open"] = vendors.breaker.is_open(row["vendor_id"])
+    return {"vendors": rows}
