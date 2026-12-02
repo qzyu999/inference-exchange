@@ -283,6 +283,25 @@ async def chat_completions(request: ChatCompletionRequest, raw_request: Request)
         consumer_country.reset(country_token)
 
 
+def _build_inference_request(request: ChatCompletionRequest, request_id: str, provider,
+                             messages_plain: list[dict]) -> InferenceRequest:
+    """The frame for one provider. With an E2E key, messages are encrypted to that key."""
+    encrypted_body = None
+    if provider.encryption_public_key:
+        # Include the consumer's public key so the provider can encrypt responses back.
+        payload = {"messages": messages_plain}
+        if request.ocip_consumer_public_key:
+            payload["consumer_public_key"] = request.ocip_consumer_public_key
+        encrypted_body = encrypt_json(payload, provider.encryption_public_key).to_dict()
+        logger.info(f"[{request_id[:8]}] 🔐 Request encrypted to provider")
+    return InferenceRequest(
+        request_id=request_id, model=request.model,
+        messages=None if encrypted_body else messages_plain,
+        encrypted_body=encrypted_body, max_tokens=request.max_tokens,
+        temperature=request.temperature, stream=request.stream,
+    )
+
+
 async def _route_and_dispatch(request: ChatCompletionRequest, consumer_id: str):
     """Match a provider (or queue) and relay the request. Runs inside a concurrency slot."""
     hub = get_hub()
@@ -403,25 +422,12 @@ async def _route_and_dispatch(request: ChatCompletionRequest, consumer_id: str):
             f"(waited {time.time() - pending.queued_at:.1f}s)"
         )
 
-        # Re-encrypt if needed (the initial inference_req was built with plaintext)
-        if provider.encryption_public_key:
-            encrypt_payload = {"messages": messages_plain}
-            if request.ocip_consumer_public_key:
-                encrypt_payload["consumer_public_key"] = request.ocip_consumer_public_key
-            encrypted_body = encrypt_json(
-                encrypt_payload,
-                provider.encryption_public_key,
-            ).to_dict()
-            inference_req = InferenceRequest(
-                request_id=request_id,
-                model=request.model,
-                messages=None,
-                encrypted_body=encrypted_body,
-                max_tokens=request.max_tokens,
-                temperature=request.temperature,
-                stream=request.stream,
-            )
-            logger.info(f"[{request_id[:8]}] 🔐 Request encrypted to provider")
+        # The scheduler already reserved the slot: a failed encryption must return it.
+        try:
+            inference_req = _build_inference_request(request, request_id, provider, messages_plain)
+        except Exception:
+            hub.abandon(pending)
+            raise
 
         # Bind queue, billing and the reserved slot before the send (MUSE-016/019)
         start_time = time.time()
@@ -530,32 +536,9 @@ async def _route_and_dispatch(request: ChatCompletionRequest, consumer_id: str):
         ))
 
     start_time = time.time()
+    # Build (and encrypt) before the bind, so a failure here holds no slot.
+    inference_req = _build_inference_request(request, request_id, provider, messages_plain)
     queue = bind(provider)
-
-    # Build request — encrypt if provider supports E2E
-    encrypted_body = None
-
-    if provider.encryption_public_key:
-        # OCIP E2E: encrypt messages to provider's key
-        # Include consumer's public key so provider can encrypt responses back
-        encrypt_payload = {"messages": messages_plain}
-        if request.ocip_consumer_public_key:
-            encrypt_payload["consumer_public_key"] = request.ocip_consumer_public_key
-        encrypted_body = encrypt_json(
-            encrypt_payload,
-            provider.encryption_public_key,
-        ).to_dict()
-        logger.info(f"[{request_id[:8]}] 🔐 Request encrypted to provider")
-
-    inference_req = InferenceRequest(
-        request_id=request_id,
-        model=request.model,
-        messages=messages_plain if not encrypted_body else None,
-        encrypted_body=encrypted_body,
-        max_tokens=request.max_tokens,
-        temperature=request.temperature,
-        stream=request.stream,
-    )
 
     try:
         await hub.send_to_provider(provider, inference_req)
@@ -570,21 +553,10 @@ async def _route_and_dispatch(request: ChatCompletionRequest, consumer_id: str):
             max_price=request.ocip_max_price,
         )
         if retry_provider and retry_provider.provider_id != provider.provider_id:
+            # Ciphertext must be rebound to the final provider's public key.
+            inference_req = _build_inference_request(request, request_id, retry_provider, messages_plain)
             queue = bind(retry_provider)
             provider = retry_provider  # Use the retry provider for billing/traces
-            # Ciphertext must be rebound to the final provider's public key.
-            retry_body = None
-            if retry_provider.encryption_public_key:
-                retry_payload = {"messages": messages_plain}
-                if request.ocip_consumer_public_key:
-                    retry_payload["consumer_public_key"] = request.ocip_consumer_public_key
-                retry_body = encrypt_json(retry_payload, retry_provider.encryption_public_key).to_dict()
-            inference_req = InferenceRequest(
-                request_id=request_id, model=request.model,
-                messages=messages_plain if retry_body is None else None,
-                encrypted_body=retry_body, max_tokens=request.max_tokens,
-                temperature=request.temperature, stream=request.stream,
-            )
             try:
                 await hub.send_to_provider(retry_provider, inference_req)
                 logger.info(f"[{request_id[:8]}] Retried on {retry_provider.name}")

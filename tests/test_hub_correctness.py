@@ -219,12 +219,27 @@ async def test_response_queue_is_bounded_and_overflow_fails_the_request():
     await hub.send_to_provider(p, req("r1"))
     for i in range(hub.RESPONSE_QUEUE_MAX + 50):
         hub.handle_provider_message("p", chunk("r1", str(i)))
-    assert queue.qsize() <= hub.RESPONSE_QUEUE_MAX
+    assert queue.qsize() == hub.RESPONSE_QUEUE_MAX + 1  # the chunks, then the error
     items = [queue.get_nowait() for _ in range(queue.qsize())]
     assert isinstance(items[-1], InferenceError) and items[-1].error == "response_overflow"
     assert p.active_requests == 0
     await asyncio.sleep(0)  # the cancel frame is sent from the event loop
     assert json.loads(json.dumps(p.ws.sent[-1])) == {"type": "cancel_request", "request_id": "r1"}
+
+
+async def test_done_after_a_full_queue_of_chunks_is_still_delivered():
+    hub = ProviderHub()
+    p = add(hub, "p")
+    billed = []
+    queue = hub.start("r1", p, on_done=billed.append)
+    await hub.send_to_provider(p, req("r1"))
+    for i in range(hub.RESPONSE_QUEUE_MAX):
+        hub.handle_provider_message("p", chunk("r1", str(i)))
+    hub.handle_provider_message("p", done("r1"))
+    items = [queue.get_nowait() for _ in range(queue.qsize())]
+    assert len(billed) == 1
+    assert isinstance(items[-1], InferenceDone)
+    assert len(items) == hub.RESPONSE_QUEUE_MAX + 1  # no chunk was dropped
 
 
 async def test_cancel_after_a_normal_finish_sends_no_frame():
@@ -242,4 +257,32 @@ async def test_send_without_start_is_refused():
     p = add(hub, "p")
     with pytest.raises(RuntimeError, match="start"):
         await hub.send_to_provider(p, req("r1"))
+    assert p.active_requests == 0
+
+
+# --- Preparation after the bind fails: the assignment and slot go back -------
+
+@pytest.mark.parametrize("queued", [False, True])
+async def test_failed_request_preparation_releases_the_slot(monkeypatch, queued):
+    from types import SimpleNamespace
+
+    from inference_exchange.coordinator import routes_inference as ri
+
+    hub = ProviderHub()
+    p = add(hub, "p")
+    p.encryption_public_key = "not-a-valid-key"
+    monkeypatch.setattr(ri, "get_hub", lambda: hub)
+    monkeypatch.setattr(ri, "get_reputation_tracker", lambda: SimpleNamespace(get_score=lambda *_: 1.0))
+    monkeypatch.setattr(ri, "_add_trace", lambda *a, **k: None)
+    monkeypatch.setattr("inference_exchange.coordinator.dependencies.get_store",
+                        lambda: SimpleNamespace(get_account=lambda _id: None))
+    if queued:  # the provider is busy, so the request waits and the scheduler reserves the slot
+        p.active_requests = 1
+        asyncio.get_running_loop().call_later(0.01, lambda: (setattr(p, "active_requests", 0), hub._schedule_dispatch()))
+    request = ri.ChatCompletionRequest(model="m", messages=[{"role": "user", "content": "x"}],
+                                       ocip_min_confidence="open")
+    with pytest.raises(Exception) as caught:
+        await ri._route_and_dispatch(request, "consumer")
+    assert not isinstance(caught.value, ri.NoCompatibleProvider)  # it failed in encryption
+    assert hub._assignments == {}
     assert p.active_requests == 0

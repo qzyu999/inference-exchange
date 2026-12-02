@@ -18,6 +18,7 @@ Kept for backward compatibility and the docker-compose demo.
 import asyncio
 import json
 import logging
+import threading
 import time
 
 import websockets
@@ -38,6 +39,8 @@ from inference_exchange.shared.protocol import (
 )
 
 logger = logging.getLogger(__name__)
+
+_END = object()  # the engine finished its stream
 
 
 class ProviderAgent:
@@ -166,23 +169,41 @@ class ProviderAgent:
             else:
                 raise ValueError("No messages or encrypted_body in request")
 
-            # Run inference in a thread pool to avoid blocking the event loop
-            loop = asyncio.get_event_loop()
+            # The engine runs on a worker thread; tokens stream back as they are made.
+            loop = asyncio.get_running_loop()
+            tokens: asyncio.Queue = asyncio.Queue()
+            stop = threading.Event()
 
-            # Stream tokens
-            for token in await loop.run_in_executor(
-                None, lambda: list(self.engine.generate_stream(
-                    messages=messages,
-                    max_tokens=req.max_tokens,
-                    temperature=req.temperature,
-                ))
-            ):
-                chunk = InferenceResponseChunk(
-                    request_id=req.request_id,
-                    token=token,
+            def generate():
+                stream = self.engine.generate_stream(
+                    messages=messages, max_tokens=req.max_tokens, temperature=req.temperature,
                 )
-                await ws.send(chunk.model_dump_json())
-                tokens_generated += 1
+                try:
+                    for token in stream:
+                        if stop.is_set():
+                            break
+                        loop.call_soon_threadsafe(tokens.put_nowait, token)
+                    loop.call_soon_threadsafe(tokens.put_nowait, _END)
+                except Exception as e:
+                    loop.call_soon_threadsafe(tokens.put_nowait, e)
+                finally:
+                    close = getattr(stream, "close", None)  # stops a generator engine early
+                    if close:
+                        close()
+
+            worker = loop.run_in_executor(None, generate)
+            try:
+                while (token := await tokens.get()) is not _END:
+                    if isinstance(token, Exception):
+                        raise token
+                    chunk = InferenceResponseChunk(request_id=req.request_id, token=token)
+                    await ws.send(chunk.model_dump_json())
+                    tokens_generated += 1
+            finally:
+                # A cancel or a send failure stops the engine. The slot stays
+                # held until the thread is done, so no second job overlaps it.
+                stop.set()
+                await asyncio.wait({worker})
 
             # Send done
             elapsed = time.time() - start

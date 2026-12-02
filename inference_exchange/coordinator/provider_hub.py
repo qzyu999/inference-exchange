@@ -374,7 +374,8 @@ class ProviderHub:
             raise ValueError(f"request {request_id[:8]} is already assigned")
         assignment = Assignment(
             request_id=request_id, provider=provider, session_id=provider.session_id,
-            queue=asyncio.Queue(maxsize=self.RESPONSE_QUEUE_MAX), on_done=on_done,
+            # One place past the chunk limit is kept for the terminal frame.
+            queue=asyncio.Queue(maxsize=self.RESPONSE_QUEUE_MAX + 1), on_done=on_done,
             holds_slot=reserved,
         )
         assignment.reserve()
@@ -507,26 +508,23 @@ class ProviderHub:
         return assignment
 
     def _deliver(self, assignment: Assignment, msg) -> bool:
-        """Put a frame on the queue. A full queue fails the request (MUSE-038)."""
-        try:
-            assignment.queue.put_nowait(msg)
-            return True
-        except asyncio.QueueFull:
-            self._fail(assignment, "response_overflow", leave_room=True)
+        """Put a chunk on the queue. Too many buffered chunks fail the request (MUSE-038).
+
+        Chunks never take the last place, so a Done or error always fits after them.
+        """
+        if assignment.queue.qsize() >= self.RESPONSE_QUEUE_MAX:
+            self._fail(assignment, "response_overflow")
             asyncio.ensure_future(self._send_cancel(assignment))
             return False
+        assignment.queue.put_nowait(msg)
+        return True
 
-    def _fail(self, assignment: Assignment, error: str, *, leave_room: bool = False) -> None:
+    def _fail(self, assignment: Assignment, error: str) -> None:
         """End a live assignment with an error. Its slot is released once."""
         if assignment.finished:
             return
         assignment.finished = True
         assignment.on_done = None
-        if leave_room:  # drop the oldest frame so the error always fits
-            try:
-                assignment.queue.get_nowait()
-            except asyncio.QueueEmpty:
-                pass
         try:
             assignment.queue.put_nowait(InferenceError(request_id=assignment.request_id, error=error))
         except asyncio.QueueFull:
