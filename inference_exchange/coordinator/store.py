@@ -263,6 +263,8 @@ class Store:
     def __init__(self, db_path: Path | None = None):
         # #84: one shared connection; the lock serializes each Store operation.
         self._lock = threading.RLock()
+        # Each replica on a shared database needs its own IE_COORDINATOR_ID.
+        self.coordinator_id = os.environ.get("IE_COORDINATOR_ID", "").strip() or "default"
         self.backend, target = resolve_backend(db_path)
         if self.backend == "postgres":
             from .db import PgConnection, redacted
@@ -407,6 +409,11 @@ class Store:
             self._conn.execute("ALTER TABLE reference_prices ADD COLUMN cache_per_mtok REAL NOT NULL DEFAULT 0")
             self._conn.commit()
             logger.info("Migration: added cache_per_mtok column to reference_prices")
+
+        outcome_columns = {r[1] for r in self._conn.execute("PRAGMA table_info(request_outcomes)")}
+        if "coordinator_id" not in outcome_columns:
+            self._conn.execute("ALTER TABLE request_outcomes ADD COLUMN coordinator_id TEXT")
+            self._conn.commit()
 
     def _ensure_account_in_transaction(self, account_id: str, name: str):
         """Insert an account only if absent. Caller owns the transaction."""
@@ -738,9 +745,10 @@ class Store:
 
     @serialized_write
     def save_request_outcome(self, trace: dict, consumer_id: str | None):
-        self._conn.execute("""INSERT INTO request_outcomes(request_id, consumer_id, timestamp, status, payload)
-            VALUES (?, ?, ?, ?, ?) ON CONFLICT(request_id) DO NOTHING""",
-            (trace["request_id"], consumer_id, trace.get("timestamp", time.time()), trace.get("status", "unknown"), json.dumps(trace)))
+        self._conn.execute("""INSERT INTO request_outcomes(request_id, consumer_id, timestamp, status, payload, coordinator_id)
+            VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(request_id) DO NOTHING""",
+            (trace["request_id"], consumer_id, trace.get("timestamp", time.time()), trace.get("status", "unknown"),
+             json.dumps(trace), self.coordinator_id))
         self._prune_outcomes()
 
     @serialized_write
@@ -768,7 +776,14 @@ class Store:
 
     @serialized_write
     def interrupt_request_outcomes(self):
-        rows = self._conn.execute("SELECT request_id, payload FROM request_outcomes WHERE status IN ('matched', 'matched_from_queue')").fetchall()
+        # Only this coordinator's unfinished requests: other replicas on the same
+        # database are still serving theirs. Rows from before the column existed are NULL.
+        rows = self._conn.execute(
+            """SELECT request_id, payload FROM request_outcomes
+               WHERE status IN ('matched', 'matched_from_queue')
+                 AND (coordinator_id = ? OR coordinator_id IS NULL)""",
+            (self.coordinator_id,),
+        ).fetchall()
         for row in rows:
             trace = json.loads(row["payload"])
             trace.update(status="interrupted", reason="Coordinator restarted before completion was confirmed.")

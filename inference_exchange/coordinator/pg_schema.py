@@ -177,6 +177,7 @@ CREATE TABLE account_actions (
 
 MIGRATIONS: list[tuple[int, str, str]] = [
     (1, "baseline from the SQLite store", BASELINE),
+    (2, "request_outcomes.coordinator_id", "ALTER TABLE request_outcomes ADD COLUMN coordinator_id TEXT"),
 ]
 
 # Tables in foreign-key order, for copies and checks.
