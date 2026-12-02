@@ -32,6 +32,22 @@ def test_restart_order_completion_and_owner_isolation(tmp_path):
     assert 'provider_country' not in json.dumps(restarted.request_outcomes(None))
 
 
+def test_restart_interrupts_only_this_coordinators_requests(tmp_path, monkeypatch):
+    path = tmp_path / 'shared.db'
+    monkeypatch.setenv('IE_COORDINATOR_ID', 'replica-a')
+    a = Store(path)
+    a.save_request_outcome({'request_id': 'ra', 'timestamp': time.time(), 'status': 'matched'}, 'alice')
+    monkeypatch.setenv('IE_COORDINATOR_ID', 'replica-b')
+    b = Store(path)
+    b.save_request_outcome({'request_id': 'rb', 'timestamp': time.time(), 'status': 'matched'}, 'bob')
+    monkeypatch.setenv('IE_COORDINATOR_ID', 'replica-a')
+    Store(path)  # replica A restarts
+    assert b.request_outcome('rb', 'bob')['status'] == 'matched'
+    assert a.request_outcome('ra', 'alice')['status'] == 'interrupted'
+    b.amend_request_outcome('rb', consumer_id='bob', status='completed')
+    assert b.request_outcome('rb', 'bob')['status'] == 'completed'
+
+
 def test_retention_is_bounded_and_never_prunes_ledger(tmp_path, monkeypatch):
     import inference_exchange.coordinator.store as module
     store = Store(tmp_path / 'db')
