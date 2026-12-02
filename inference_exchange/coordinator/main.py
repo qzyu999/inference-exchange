@@ -37,6 +37,7 @@ from .routes_exchange import router as exchange_router
 from .routes_handshake import router as handshake_router
 from .routes_inference import router as inference_router
 from .routes_provider import router as provider_owner_router
+from .routes_payments import router as payments_router
 from .event_bus import public_event
 from .model_registry import ModelRegistry
 from .provider_hub import ProviderHub
@@ -226,6 +227,20 @@ async def paid_expiry_loop(requests):
         await asyncio.sleep(PAID_EXPIRY_INTERVAL)
 
 
+OUTBOX_INTERVAL = 5.0
+
+
+async def outbox_loop(payments):
+    """Send refund outbox rows (BILL-022). Rows are claimed with SKIP LOCKED, so every replica can run it."""
+    while True:
+        try:
+            await asyncio.to_thread(payments.run_outbox)
+            await asyncio.to_thread(payments.replay_deferred)
+        except Exception as e:
+            logger.error(f"Payment outbox run failed: {type(e).__name__}")
+        await asyncio.sleep(OUTBOX_INTERVAL)
+
+
 def create_app() -> FastAPI:
     if is_production() and not os.environ.get("IE_JWT_SECRET"):
         raise RuntimeError("IE_JWT_SECRET must be set when IE_ENV=prod (sessions would not survive restarts)")
@@ -250,6 +265,8 @@ def create_app() -> FastAPI:
         outcome_task = asyncio.create_task(outcome_cleanup_loop())
         expiry_task = (asyncio.create_task(paid_expiry_loop(services.requests))
                        if services.requests is not None else None)
+        outbox_task = (asyncio.create_task(outbox_loop(services.payments))
+                       if services.payments is not None else None)
         country_task = asyncio.create_task(country_cleanup_loop())
         # Start attestation challenge background task
         task = asyncio.create_task(attestation_challenge_loop(hub))
@@ -274,6 +291,12 @@ def create_app() -> FastAPI:
             await outcome_task
         except asyncio.CancelledError:
             pass
+        if outbox_task is not None:
+            outbox_task.cancel()
+            try:
+                await outbox_task
+            except asyncio.CancelledError:
+                pass
         if expiry_task is not None:
             expiry_task.cancel()
             try:
@@ -386,6 +409,7 @@ def create_app() -> FastAPI:
     app.include_router(handshake_router)
     app.include_router(confidential_router)
     app.include_router(inference_router)
+    app.include_router(payments_router)
 
     # Provider WebSocket endpoint
     registration_guard = RegistrationGuard()

@@ -165,10 +165,13 @@ class Wallet:
                                (request_id, lot_id, take))
 
     def _held_by_lot(self, account_id: str) -> dict[int, int]:
+        """Credit not free on each lot: request holds plus refund and dispute reservations."""
         rows = self._conn.execute(
-            """SELECT a.lot_id, SUM(a.amount_micro) AS held FROM hold_allocations a
-               JOIN funding_lots l ON l.lot_id = a.lot_id
-               WHERE l.account_id = %s GROUP BY a.lot_id""", (account_id,)).fetchall()
+            """SELECT x.lot_id, SUM(x.amount_micro) AS held FROM (
+                   SELECT lot_id, amount_micro FROM hold_allocations
+                   UNION ALL SELECT lot_id, amount_micro FROM lot_reservations) x
+               JOIN funding_lots l ON l.lot_id = x.lot_id
+               WHERE l.account_id = %s GROUP BY x.lot_id""", (account_id,)).fetchall()
         return {r["lot_id"]: int(r["held"]) for r in rows}
 
     # --- funding ---------------------------------------------------------------
@@ -205,7 +208,8 @@ class Wallet:
                                             (GRANTS + ":" + mode, None, -amount)])
             return True
 
-    def credit_payment(self, account_id: str, amount: int, *, rail: str, rail_ref: str, mode: str) -> bool:
+    def credit_payment(self, account_id: str, amount: int, *, rail: str, rail_ref: str, mode: str,
+                       payment_ref: str | None = None) -> bool:
         """A confirmed payment becomes one paid lot. A repeat of the same rail reference is a no-op (BILL-021)."""
         if amount <= 0:
             raise WalletError("payment amount must be positive")
@@ -215,10 +219,10 @@ class Wallet:
             clearing = CLEARING.format(rail=rail) + ":" + mode
             self._ledger_account(clearing, mode, "rail_clearing")
             lot = self._conn.execute(
-                "INSERT INTO funding_lots (account_id, mode, kind, rail_id, rail_ref, amount_micro, remaining_micro, created_at) "
-                "VALUES (%s, %s, 'paid', %s, %s, %s, %s, %s) "
+                "INSERT INTO funding_lots (account_id, mode, kind, rail_id, rail_ref, payment_ref, amount_micro, "
+                "remaining_micro, created_at) VALUES (%s, %s, 'paid', %s, %s, %s, %s, %s, %s) "
                 "ON CONFLICT (rail_id, rail_ref) WHERE kind = 'paid' DO NOTHING RETURNING lot_id",
-                (account_id, mode, rail, rail_ref, amount, amount, time.time())).fetchone()
+                (account_id, mode, rail, rail_ref, payment_ref, amount, amount, time.time())).fetchone()
             if lot is None:
                 return False
             self._post(mode, "funding", f"funding:{rail}:{rail_ref}",
@@ -422,7 +426,10 @@ class Wallet:
                 """SELECT l.kind, SUM(l.remaining_micro) AS remaining,
                           COALESCE(SUM(h.held), 0) AS held
                    FROM funding_lots l
-                   LEFT JOIN (SELECT lot_id, SUM(amount_micro) AS held FROM hold_allocations GROUP BY lot_id) h
+                   LEFT JOIN (SELECT lot_id, SUM(amount_micro) AS held FROM (
+                                SELECT lot_id, amount_micro FROM hold_allocations
+                                UNION ALL SELECT lot_id, amount_micro FROM lot_reservations) x
+                              GROUP BY lot_id) h
                      ON h.lot_id = l.lot_id
                    WHERE l.account_id = %s GROUP BY l.kind""", (account_id,)).fetchall()
         by = {r["kind"]: (int(r["remaining"]), int(r["held"])) for r in rows}
@@ -527,7 +534,9 @@ class Wallet:
         with self._tx():
             q = self._conn.execute
             problems += [f"overspent lot {r['lot_id']}" for r in q(
-                """SELECT l.lot_id FROM funding_lots l JOIN hold_allocations a ON a.lot_id = l.lot_id
+                """SELECT l.lot_id FROM funding_lots l JOIN (
+                       SELECT lot_id, amount_micro FROM hold_allocations
+                       UNION ALL SELECT lot_id, amount_micro FROM lot_reservations) a ON a.lot_id = l.lot_id
                    GROUP BY l.lot_id, l.remaining_micro HAVING SUM(a.amount_micro) > l.remaining_micro""")]
             problems += [f"hold mismatch {r['request_id']}" for r in q(
                 """SELECT r.request_id FROM paid_requests r

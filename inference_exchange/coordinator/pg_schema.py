@@ -381,12 +381,108 @@ CREATE TABLE limit_changes (
 );
 """
 
+# Version 5: funding orders, the rail inbox, refunds, the outbox and disputes
+# (BILL-020/021/022, D19, design §6.3 and §8.3).
+PAYMENTS = """
+CREATE TABLE funding_orders (
+    order_id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    rail_id TEXT NOT NULL,
+    amount_micro BIGINT NOT NULL CHECK (amount_micro > 0),
+    rail_amount BIGINT NOT NULL CHECK (rail_amount > 0),
+    currency TEXT NOT NULL,
+    rail_ref TEXT,
+    status TEXT NOT NULL DEFAULT 'created'
+        CHECK (status IN ('created', 'open', 'paid', 'expired', 'needs_review')),
+    created_at DOUBLE PRECISION NOT NULL,
+    FOREIGN KEY (account_id, mode) REFERENCES wallet_accounts (account_id, mode)
+);
+CREATE UNIQUE INDEX funding_orders_rail_ref ON funding_orders (rail_id, rail_ref) WHERE rail_ref IS NOT NULL;
+
+-- The inbox: every rail event is stored before it is processed (BILL-021).
+CREATE TABLE rail_events (
+    rail_id TEXT NOT NULL,
+    rail_event_id TEXT NOT NULL,
+    type TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('received', 'processed', 'needs_review', 'deferred', 'ignored')),
+    received_at DOUBLE PRECISION NOT NULL,
+    processed_at DOUBLE PRECISION,
+    PRIMARY KEY (rail_id, rail_event_id)
+);
+
+ALTER TABLE funding_lots ADD COLUMN payment_ref TEXT;
+
+CREATE TABLE refunds (
+    refund_id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    amount_micro BIGINT NOT NULL CHECK (amount_micro > 0),
+    phase TEXT NOT NULL CHECK (phase IN ('pending', 'succeeded', 'failed')),
+    created_at DOUBLE PRECISION NOT NULL,
+    finished_at DOUBLE PRECISION,
+    FOREIGN KEY (account_id, mode) REFERENCES wallet_accounts (account_id, mode)
+);
+
+-- One part per funding lot: a refund returns money to the payment that funded it.
+CREATE TABLE refund_parts (
+    refund_id TEXT NOT NULL REFERENCES refunds (refund_id),
+    lot_id BIGINT NOT NULL REFERENCES funding_lots (lot_id),
+    amount_micro BIGINT NOT NULL CHECK (amount_micro > 0),
+    rail_amount BIGINT NOT NULL CHECK (rail_amount > 0),
+    phase TEXT NOT NULL DEFAULT 'pending' CHECK (phase IN ('pending', 'succeeded', 'failed')),
+    rail_refund_ref TEXT,
+    PRIMARY KEY (refund_id, lot_id)
+);
+
+-- The outbox: an external money effect starts only from a committed row (BILL-022).
+CREATE TABLE outbox (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    kind TEXT NOT NULL CHECK (kind IN ('refund_part')),
+    key TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued', 'done', 'stuck')),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_at DOUBLE PRECISION NOT NULL,
+    last_error TEXT,
+    UNIQUE (kind, key)
+);
+CREATE INDEX outbox_due ON outbox (next_at) WHERE status = 'queued';
+
+-- Credit a pending refund or an open dispute holds on a lot (Refunds.tla RefundHold, dhold).
+-- Free credit = remaining - request holds - these reservations.
+CREATE TABLE lot_reservations (
+    owner TEXT NOT NULL,            -- 'refund:<id>' or 'dispute:<id>'
+    lot_id BIGINT NOT NULL REFERENCES funding_lots (lot_id),
+    amount_micro BIGINT NOT NULL CHECK (amount_micro > 0),
+    PRIMARY KEY (owner, lot_id)
+);
+CREATE INDEX lot_reservations_lot ON lot_reservations (lot_id);
+
+CREATE TABLE disputes (
+    dispute_id TEXT PRIMARY KEY,
+    rail_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    lot_id BIGINT NOT NULL REFERENCES funding_lots (lot_id),
+    amount_micro BIGINT NOT NULL CHECK (amount_micro > 0),
+    held_micro BIGINT NOT NULL CHECK (held_micro >= 0),
+    shortfall_micro BIGINT NOT NULL CHECK (shortfall_micro >= 0),
+    status TEXT NOT NULL CHECK (status IN ('open', 'won', 'lost')),
+    opened_at DOUBLE PRECISION NOT NULL,
+    closed_at DOUBLE PRECISION,
+    CHECK (held_micro + shortfall_micro = amount_micro)
+);
+"""
+
 MIGRATIONS: list[tuple[int, str, str]] = [
     (1, "baseline from the SQLite store", BASELINE),
     (2, "request_outcomes.coordinator_id", "ALTER TABLE request_outcomes ADD COLUMN coordinator_id TEXT"),
     (3, "paid-path ledger: postings, lots, holds", LEDGER),
     (4, "paid request metadata and reconciliation items", REQUESTS),
     (5, "vendors, upstream attempts and limits", VENDORS),
+    (6, "funding orders, rail inbox, refunds, outbox and disputes", PAYMENTS),
 ]
 
 # Tables in foreign-key order, for copies and checks.
