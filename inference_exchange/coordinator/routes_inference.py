@@ -283,6 +283,25 @@ async def chat_completions(request: ChatCompletionRequest, raw_request: Request)
         consumer_country.reset(country_token)
 
 
+def _build_inference_request(request: ChatCompletionRequest, request_id: str, provider,
+                             messages_plain: list[dict]) -> InferenceRequest:
+    """The frame for one provider. With an E2E key, messages are encrypted to that key."""
+    encrypted_body = None
+    if provider.encryption_public_key:
+        # Include the consumer's public key so the provider can encrypt responses back.
+        payload = {"messages": messages_plain}
+        if request.ocip_consumer_public_key:
+            payload["consumer_public_key"] = request.ocip_consumer_public_key
+        encrypted_body = encrypt_json(payload, provider.encryption_public_key).to_dict()
+        logger.info(f"[{request_id[:8]}] 🔐 Request encrypted to provider")
+    return InferenceRequest(
+        request_id=request_id, model=request.model,
+        messages=None if encrypted_body else messages_plain,
+        encrypted_body=encrypted_body, max_tokens=request.max_tokens,
+        temperature=request.temperature, stream=request.stream,
+    )
+
+
 async def _route_and_dispatch(request: ChatCompletionRequest, consumer_id: str):
     """Match a provider (or queue) and relay the request. Runs inside a concurrency slot."""
     hub = get_hub()
@@ -373,6 +392,7 @@ async def _route_and_dispatch(request: ChatCompletionRequest, consumer_id: str):
                 timeout=hub.QUEUE_TIMEOUT_SECONDS,
             )
         except asyncio.TimeoutError:
+            hub.abandon(pending)
             _add_trace({
                 "request_id": request_id,
                 "timestamp": time.time(),
@@ -384,6 +404,10 @@ async def _route_and_dispatch(request: ChatCompletionRequest, consumer_id: str):
                 "providers_evaluated": hub.provider_count,
             }, consumer_id)
             raise QueueTimeout(hub.QUEUE_TIMEOUT_SECONDS)
+
+        except BaseException:
+            hub.abandon(pending)  # client gone while waiting: return any reserved slot
+            raise
 
         if pending.cleared:
             raise QueueCleared()
@@ -398,32 +422,24 @@ async def _route_and_dispatch(request: ChatCompletionRequest, consumer_id: str):
             f"(waited {time.time() - pending.queued_at:.1f}s)"
         )
 
-        # Re-encrypt if needed (the initial inference_req was built with plaintext)
-        if provider.encryption_public_key:
-            encrypt_payload = {"messages": messages_plain}
-            if request.ocip_consumer_public_key:
-                encrypt_payload["consumer_public_key"] = request.ocip_consumer_public_key
-            encrypted_body = encrypt_json(
-                encrypt_payload,
-                provider.encryption_public_key,
-            ).to_dict()
-            inference_req = InferenceRequest(
-                request_id=request_id,
-                model=request.model,
-                messages=None,
-                encrypted_body=encrypted_body,
-                max_tokens=request.max_tokens,
-                temperature=request.temperature,
-                stream=request.stream,
-            )
-            logger.info(f"[{request_id[:8]}] 🔐 Request encrypted to provider")
+        # The scheduler already reserved the slot: a failed encryption must return it.
+        try:
+            inference_req = _build_inference_request(request, request_id, provider, messages_plain)
+        except Exception:
+            hub.abandon(pending)
+            raise
 
-        # Now send to the assigned provider
-        queue = hub.create_response_queue(request_id)
+        # Bind queue, billing and the reserved slot before the send (MUSE-016/019)
+        start_time = time.time()
+        queue_wait = int((time.time() - pending.queued_at) * 1000)
+        queue = hub.start(request_id, provider, reserved=True, on_done=_make_billing_callback(
+            request_id, request.model, provider, consumer_id, input_token_estimate, start_time,
+            preference=request.ocip_preference, queued=True, queue_wait_ms=queue_wait,
+        ))
         try:
             await hub.send_to_provider(provider, inference_req)
         except Exception as e:
-            hub.remove_response_queue(request_id)
+            hub.finish(request_id)
             raise ProviderError(f"Failed to reach provider: {e}")
 
         # Build scoring trace
@@ -477,18 +493,6 @@ async def _route_and_dispatch(request: ChatCompletionRequest, consumer_id: str):
                 "source": "queue",
             })
 
-        # Register billing callback so InferenceDone triggers billing
-        # even if the streaming generator is cancelled by FastAPI
-        start_time = time.time()
-        queue_wait = int((time.time() - pending.queued_at) * 1000)
-        hub.register_billing_callback(
-            request_id,
-            _make_billing_callback(
-                request_id, request.model, provider, consumer_id, input_token_estimate, start_time,
-                preference=request.ocip_preference, queued=True, queue_wait_ms=queue_wait,
-            ),
-        )
-
         if request.stream:
             return StreamingResponse(
                 _stream_response(request_id, request.model, queue, hub, provider, consumer_id, start_time),
@@ -524,38 +528,22 @@ async def _route_and_dispatch(request: ChatCompletionRequest, consumer_id: str):
 
     request_id = str(uuid.uuid4())
 
-    # Create response queue before sending request
-    queue = hub.create_response_queue(request_id)
+    def bind(target):
+        """Queue, billing callback and slot exist before the send (MUSE-016)."""
+        return hub.start(request_id, target, on_done=_make_billing_callback(
+            request_id, request.model, target, consumer_id, input_token_estimate, start_time,
+            preference=request.ocip_preference,
+        ))
 
-    # Build request — encrypt if provider supports E2E
-    encrypted_body = None
-
-    if provider.encryption_public_key:
-        # OCIP E2E: encrypt messages to provider's key
-        # Include consumer's public key so provider can encrypt responses back
-        encrypt_payload = {"messages": messages_plain}
-        if request.ocip_consumer_public_key:
-            encrypt_payload["consumer_public_key"] = request.ocip_consumer_public_key
-        encrypted_body = encrypt_json(
-            encrypt_payload,
-            provider.encryption_public_key,
-        ).to_dict()
-        logger.info(f"[{request_id[:8]}] 🔐 Request encrypted to provider")
-
-    inference_req = InferenceRequest(
-        request_id=request_id,
-        model=request.model,
-        messages=messages_plain if not encrypted_body else None,
-        encrypted_body=encrypted_body,
-        max_tokens=request.max_tokens,
-        temperature=request.temperature,
-        stream=request.stream,
-    )
+    start_time = time.time()
+    # Build (and encrypt) before the bind, so a failure here holds no slot.
+    inference_req = _build_inference_request(request, request_id, provider, messages_plain)
+    queue = bind(provider)
 
     try:
         await hub.send_to_provider(provider, inference_req)
     except Exception as e:
-        hub.remove_response_queue(request_id)
+        hub.finish(request_id)
         # RETRY: try another provider
         logger.warning(f"[{request_id[:8]}] Provider {provider.name} unreachable, retrying...")
         retry_provider = hub.select_provider(
@@ -565,26 +553,15 @@ async def _route_and_dispatch(request: ChatCompletionRequest, consumer_id: str):
             max_price=request.ocip_max_price,
         )
         if retry_provider and retry_provider.provider_id != provider.provider_id:
-            queue = hub.create_response_queue(request_id)
-            provider = retry_provider  # Use the retry provider for billing/traces
             # Ciphertext must be rebound to the final provider's public key.
-            retry_body = None
-            if retry_provider.encryption_public_key:
-                retry_payload = {"messages": messages_plain}
-                if request.ocip_consumer_public_key:
-                    retry_payload["consumer_public_key"] = request.ocip_consumer_public_key
-                retry_body = encrypt_json(retry_payload, retry_provider.encryption_public_key).to_dict()
-            inference_req = InferenceRequest(
-                request_id=request_id, model=request.model,
-                messages=messages_plain if retry_body is None else None,
-                encrypted_body=retry_body, max_tokens=request.max_tokens,
-                temperature=request.temperature, stream=request.stream,
-            )
+            inference_req = _build_inference_request(request, request_id, retry_provider, messages_plain)
+            queue = bind(retry_provider)
+            provider = retry_provider  # Use the retry provider for billing/traces
             try:
                 await hub.send_to_provider(retry_provider, inference_req)
                 logger.info(f"[{request_id[:8]}] Retried on {retry_provider.name}")
             except Exception as e2:
-                hub.remove_response_queue(request_id)
+                hub.finish(request_id)
                 raise ProviderError(f"All providers failed: {e2}")
         else:
             raise ProviderError(f"Failed to reach provider: {e}")
@@ -622,17 +599,6 @@ async def _route_and_dispatch(request: ChatCompletionRequest, consumer_id: str):
             "served_model": served_model_for_request(request.model, provider) if provider is not None else None,
             "score": max((s["score"] for s in scoring_details if s["selected"]), default=0),
         })
-
-    # Register billing callback so InferenceDone triggers billing
-    # even if the streaming generator is cancelled by FastAPI
-    start_time = time.time()
-    hub.register_billing_callback(
-        request_id,
-        _make_billing_callback(
-            request_id, request.model, provider, consumer_id, input_token_estimate, start_time,
-            preference=request.ocip_preference,
-        ),
-    )
 
     if request.stream:
         return StreamingResponse(
@@ -732,7 +698,8 @@ async def _stream_response(
         elif outcome == "error":
             reputation.record_error(provider.provider_id)
     finally:
-        hub.remove_response_queue(request_id)
+        # Normal end: finish. Client disconnect or timeout: tell the provider (MUSE-017).
+        await hub.cancel(request_id)
 
 
 async def _collect_response(
@@ -768,7 +735,7 @@ async def _collect_response(
                 reputation.record_error(provider.provider_id)
                 raise ProviderError(msg.error)
     finally:
-        hub.remove_response_queue(request_id)
+        await hub.cancel(request_id)
 
     # Record reputation — success
     reputation = get_reputation_tracker()
