@@ -175,9 +175,120 @@ CREATE TABLE account_actions (
 );
 """
 
+# Version 2: the paid-path ledger (decisions 0009 and 0010; design §6.1).
+# Money is only in ledger_transactions + postings. funding_lots.remaining_micro
+# is a cache of its postings, changed in the same transaction.
+LEDGER = """
+CREATE TABLE wallet_accounts (
+    account_id TEXT NOT NULL,
+    mode TEXT NOT NULL CHECK (mode IN ('live', 'test')),
+    created_at DOUBLE PRECISION NOT NULL,
+    PRIMARY KEY (account_id),
+    UNIQUE (account_id, mode)
+);
+
+CREATE TABLE ledger_accounts (
+    ledger_account_id TEXT PRIMARY KEY,
+    mode TEXT NOT NULL CHECK (mode IN ('live', 'test')),
+    owner_id TEXT,
+    kind TEXT NOT NULL CHECK (kind IN ('customer_sponsored', 'customer_paid', 'platform_revenue',
+                                       'rail_clearing', 'sponsor_grants', 'provider_payable', 'write_off')),
+    UNIQUE (ledger_account_id, mode)
+);
+
+CREATE TABLE funding_lots (
+    lot_id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    account_id TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('sponsored', 'paid')),
+    rail_id TEXT,
+    rail_ref TEXT,
+    amount_micro BIGINT NOT NULL CHECK (amount_micro > 0),
+    remaining_micro BIGINT NOT NULL CHECK (remaining_micro >= 0),
+    created_at DOUBLE PRECISION NOT NULL,
+    FOREIGN KEY (account_id, mode) REFERENCES wallet_accounts (account_id, mode),
+    UNIQUE (lot_id, mode),
+    CHECK (remaining_micro <= amount_micro),
+    CHECK ((kind = 'paid') = (rail_id IS NOT NULL AND rail_ref IS NOT NULL))
+);
+CREATE UNIQUE INDEX funding_lots_rail_ref ON funding_lots (rail_id, rail_ref) WHERE kind = 'paid';
+CREATE INDEX funding_lots_account ON funding_lots (account_id, kind, lot_id);
+
+CREATE TABLE paid_requests (
+    request_id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    phase TEXT NOT NULL CHECK (phase IN ('held', 'charged', 'released')),
+    hold_micro BIGINT NOT NULL CHECK (hold_micro > 0),
+    charge_micro BIGINT NOT NULL DEFAULT 0 CHECK (charge_micro >= 0),
+    excess_micro BIGINT NOT NULL DEFAULT 0 CHECK (excess_micro >= 0),
+    created_at DOUBLE PRECISION NOT NULL,
+    finished_at DOUBLE PRECISION,
+    FOREIGN KEY (account_id, mode) REFERENCES wallet_accounts (account_id, mode),
+    CHECK (charge_micro <= hold_micro),
+    CHECK ((phase = 'charged') = (charge_micro > 0))
+);
+
+CREATE TABLE hold_allocations (
+    request_id TEXT NOT NULL REFERENCES paid_requests (request_id),
+    lot_id BIGINT NOT NULL REFERENCES funding_lots (lot_id),
+    amount_micro BIGINT NOT NULL CHECK (amount_micro > 0),
+    PRIMARY KEY (request_id, lot_id)
+);
+CREATE INDEX hold_allocations_lot ON hold_allocations (lot_id);
+
+CREATE TABLE ledger_transactions (
+    txn_id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    mode TEXT NOT NULL CHECK (mode IN ('live', 'test')),
+    kind TEXT NOT NULL CHECK (kind IN ('grant', 'funding', 'charge', 'refund', 'dispute', 'correction')),
+    idempotency_key TEXT NOT NULL,
+    request_id TEXT REFERENCES paid_requests (request_id),
+    at DOUBLE PRECISION NOT NULL,
+    UNIQUE (mode, idempotency_key),
+    UNIQUE (txn_id, mode)
+);
+CREATE UNIQUE INDEX one_charge_per_request ON ledger_transactions (request_id) WHERE kind = 'charge';
+
+CREATE TABLE postings (
+    posting_id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    txn_id BIGINT NOT NULL,
+    mode TEXT NOT NULL,
+    ledger_account_id TEXT NOT NULL,
+    lot_id BIGINT,
+    amount_micro BIGINT NOT NULL CHECK (amount_micro <> 0),
+    FOREIGN KEY (txn_id, mode) REFERENCES ledger_transactions (txn_id, mode),
+    FOREIGN KEY (ledger_account_id, mode) REFERENCES ledger_accounts (ledger_account_id, mode),
+    FOREIGN KEY (lot_id, mode) REFERENCES funding_lots (lot_id, mode)
+);
+CREATE INDEX postings_txn ON postings (txn_id);
+CREATE INDEX postings_lot ON postings (lot_id) WHERE lot_id IS NOT NULL;
+
+-- Postings are immutable: a correction is a new transaction (decision 0009).
+CREATE FUNCTION postings_immutable() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN RAISE EXCEPTION 'postings are immutable'; END $$;
+CREATE TRIGGER postings_no_update BEFORE UPDATE OR DELETE ON postings
+    FOR EACH ROW EXECUTE FUNCTION postings_immutable();
+CREATE TRIGGER ledger_transactions_no_update BEFORE UPDATE OR DELETE ON ledger_transactions
+    FOR EACH ROW EXECUTE FUNCTION postings_immutable();
+
+-- The lines of every transaction sum to zero, checked when the transaction commits.
+CREATE FUNCTION postings_balance() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE total BIGINT; lines INT;
+BEGIN
+    SELECT COALESCE(SUM(amount_micro), 0), COUNT(*) INTO total, lines FROM postings WHERE txn_id = NEW.txn_id;
+    IF total <> 0 OR lines < 2 THEN
+        RAISE EXCEPTION 'postings of transaction % must sum to zero (sum %, lines %)', NEW.txn_id, total, lines;
+    END IF;
+    RETURN NULL;
+END $$;
+CREATE CONSTRAINT TRIGGER postings_sum_to_zero AFTER INSERT ON postings
+    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION postings_balance();
+"""
+
 MIGRATIONS: list[tuple[int, str, str]] = [
     (1, "baseline from the SQLite store", BASELINE),
     (2, "request_outcomes.coordinator_id", "ALTER TABLE request_outcomes ADD COLUMN coordinator_id TEXT"),
+    (3, "paid-path ledger: postings, lots, holds", LEDGER),
 ]
 
 # Tables in foreign-key order, for copies and checks.

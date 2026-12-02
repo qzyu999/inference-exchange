@@ -142,24 +142,33 @@ These requirements apply to paid-path accounts in live mode and test mode (decis
 MUST: Each money event is one ledger transaction with a unique idempotency key. Its postings are integer micro-USD and sum to zero. The database rejects a commit where they do not.
 MUST NOT: The system update or delete a posting. A correction is a new transaction.
 
+Note: `paid/wallet.py` implements this on PostgreSQL, modelled by `formal/paid/Ledger.tla`. It is partial until slice 5 routes paid requests through the wallet.
+
 - Principle: P7
-- Status: not-implemented
+- Status: partial
+- Verified by: tests/test_wallet.py::test_every_transaction_sums_to_zero_and_postings_are_immutable, tests/test_wallet.py::test_database_rejects_an_unbalanced_transaction, tests/test_wallet.py::test_multi_lot_charge_is_one_transaction_with_a_line_per_lot
 - Issue: #297
 
 ### BILL-015: A hold comes before dispatch
 
 MUST: Before the first upstream call, the system holds the maximum charge of the selected route in one transaction. If available funds do not cover it, the system returns HTTP 402 and calls no upstream.
 
+Note: `paid/wallet.py` implements this on PostgreSQL, modelled by `formal/paid/Ledger.tla`. It is partial until slice 5 routes paid requests through the wallet.
+
 - Principle: P7
-- Status: not-implemented
+- Status: partial
+- Verified by: tests/test_wallet.py::test_reserve_without_funds_raises_and_writes_nothing, tests/test_wallet.py::test_concurrent_reserves_never_overspend
 - Issue: #297
 
 ### BILL-016: One charge per request, within its hold
 
 MUST: A paid request has at most one charge. Only the active attempt, from the session that received it, can settle it. The charge is not more than the hold.
 
+Note: `paid/wallet.py` implements this on PostgreSQL, modelled by `formal/paid/Ledger.tla`. It is partial until slice 5 routes paid requests through the wallet.
+
 - Principle: P7
-- Status: not-implemented
+- Status: partial
+- Verified by: tests/test_wallet.py::test_settle_caps_at_the_hold_and_reports_the_excess, tests/test_wallet.py::test_settle_twice_or_after_release_changes_nothing, tests/test_wallet.py::test_concurrent_settle_and_release_one_wins
 - Issue: #297
 
 ### BILL-017: Upstream usage is validated
@@ -191,16 +200,22 @@ MUST: If the client ends a stream, the system charges the delivered lower bound:
 MUST: Sponsored credit is used first, then paid lots oldest first. A refund draws only on paid credit that is not held, from the rail that funded it.
 MUST NOT: A refund pay out sponsored credit or credit that a request holds.
 
+Note: `paid/wallet.py` implements this on PostgreSQL, modelled by `formal/paid/Ledger.tla`. It is partial until slice 5 routes paid requests through the wallet.
+
 - Principle: P7
-- Status: not-implemented
+- Status: partial
+- Verified by: tests/test_wallet.py::test_reserve_draws_sponsored_first_then_oldest_paid, tests/test_wallet.py::test_sponsored_credit_is_never_refundable
 - Issue: #297
 
 ### BILL-021: A payment credits once
 
 MUST: A rail event is stored by `(rail_id, rail_event_id)` before it is processed. A payment credits its order at most once. An amount, currency or account that does not match the order is not credited and becomes a reconciliation item.
 
+Note: `paid/wallet.py` implements this on PostgreSQL, modelled by `formal/paid/Ledger.tla`. It is partial until slice 5 routes paid requests through the wallet.
+
 - Principle: P7
-- Status: not-implemented
+- Status: partial
+- Verified by: tests/test_wallet.py::test_a_payment_credits_once
 - Issue: #297
 
 ### BILL-022: External money effects go through the outbox
@@ -233,8 +248,11 @@ Note: Alpha defaults are a vendor cap of $10 a day, an account cap of $20 and an
 
 MUST: Each account, key, lot, transaction, posting, request and rail event has one mode. A record cannot refer to a record of the other mode. Test mode uses only the rail sandbox and mock vendors.
 
+Note: `paid/wallet.py` implements this on PostgreSQL, modelled by `formal/paid/Ledger.tla`. It is partial until slice 5 routes paid requests through the wallet.
+
 - Principle: P7, P6
-- Status: not-implemented
+- Status: partial
+- Verified by: tests/test_wallet.py::test_live_and_test_money_never_mix
 - Issue: #297
 
 ### BILL-026: Request outcome lookup and idempotency keys
