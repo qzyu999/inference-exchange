@@ -86,9 +86,18 @@ def test_rank_order_does_not_depend_on_input_order(rows):
 
 # --- pricing.input_bound: no tokenizer needed (BILL-018) ---------------------
 
+@settings(max_examples=200, deadline=None)
+@given(st.text(max_size=300), st.text(max_size=50))
+def test_input_bound_covers_role_text(role, content):
+    """The role is forwarded to the template too, so its bytes count."""
+    msgs = [{"role": role, "content": content}]
+    sent = len(role.encode("utf-8")) + len(content.encode("utf-8"))
+    assert pricing.input_bound(msgs) >= sent + pricing.MESSAGE_OVERHEAD_TOKENS
+
+
 def test_input_bound_is_bytes_plus_message_overhead():
-    msgs = [{"role": "user", "content": "héllo"}]  # 6 UTF-8 bytes
-    assert pricing.input_bound(msgs) == 6 + pricing.MESSAGE_OVERHEAD_TOKENS
+    msgs = [{"role": "user", "content": "héllo"}]  # 4 + 6 UTF-8 bytes
+    assert pricing.input_bound(msgs) == 4 + 6 + pricing.MESSAGE_OVERHEAD_TOKENS
 
 
 @settings(max_examples=300, deadline=None)

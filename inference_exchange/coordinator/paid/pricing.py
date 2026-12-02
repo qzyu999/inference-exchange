@@ -26,17 +26,20 @@ def cost(tokens: int, price: str | float) -> int:
 
 
 def input_bound(messages: list[dict]) -> int:
-    """UTF-8 bytes of every message's content, plus a fixed overhead per message.
+    """UTF-8 bytes of every message's role and content, plus a fixed overhead per message.
 
     Every byte-level BPE tokenizer emits at most one token per byte, so this is
-    an upper bound on prompt tokens that needs no tokenizer.
+    an upper bound on prompt tokens that needs no tokenizer. The role is
+    forwarded into the chat template, so it counts too.
     """
     total = 0
     for m in messages:
-        content = m.get("content", "") if isinstance(m, dict) else getattr(m, "content", "")
-        if not isinstance(content, str):
-            content = str(content)
-        total += len(content.encode("utf-8")) + MESSAGE_OVERHEAD_TOKENS
+        for field in ("role", "content"):
+            value = m.get(field, "") if isinstance(m, dict) else getattr(m, field, "")
+            if not isinstance(value, str):
+                value = str(value)
+            total += len(value.encode("utf-8"))
+        total += MESSAGE_OVERHEAD_TOKENS
     return total
 
 
