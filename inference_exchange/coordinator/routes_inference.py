@@ -551,8 +551,10 @@ async def _route_and_dispatch(request: ChatCompletionRequest, consumer_id: str):
             preference=request.ocip_preference,
             min_confidence=request.ocip_min_confidence,
             max_price=request.ocip_max_price,
+            session_id=request.ocip_session_id,
+            exclude={provider.provider_id},
         )
-        if retry_provider and retry_provider.provider_id != provider.provider_id:
+        if retry_provider is not None:
             # Ciphertext must be rebound to the final provider's public key.
             inference_req = _build_inference_request(request, request_id, retry_provider, messages_plain)
             queue = bind(retry_provider)
