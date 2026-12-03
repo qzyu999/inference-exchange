@@ -235,7 +235,7 @@ async def outbox_loop(payments):
     while True:
         try:
             await asyncio.to_thread(payments.run_outbox)
-            await asyncio.to_thread(payments.replay_deferred)
+            await asyncio.to_thread(payments.replay_pending)
         except Exception as e:
             logger.error(f"Payment outbox run failed: {type(e).__name__}")
         await asyncio.sleep(OUTBOX_INTERVAL)

@@ -224,7 +224,7 @@ Note: `paid/wallet.py` implements this on PostgreSQL, modelled by `formal/paid/L
 
 - Principle: P7
 - Status: implemented
-- Verified by: tests/test_wallet.py::test_a_payment_credits_once, tests/test_payments.py::test_checkout_credits_once_after_a_verified_webhook, tests/test_payments.py::test_concurrent_deliveries_of_one_event_credit_once, tests/test_payments.py::test_a_second_event_for_the_same_payment_credits_once, tests/test_payments.py::test_bad_signature_old_timestamp_and_unknown_order_never_credit, tests/test_payments.py::test_an_amount_or_currency_that_does_not_match_the_order_needs_review, tests/test_payments_e2e.py::test_webhook_with_a_bad_signature_is_400_and_credits_nothing
+- Verified by: tests/test_wallet.py::test_a_payment_credits_once, tests/test_payments.py::test_checkout_credits_once_after_a_verified_webhook, tests/test_payments.py::test_concurrent_deliveries_of_one_event_credit_once, tests/test_payments.py::test_a_second_event_for_the_same_payment_credits_once, tests/test_payments.py::test_bad_signature_old_timestamp_and_unknown_order_never_credit, tests/test_payments.py::test_an_amount_or_currency_that_does_not_match_the_order_needs_review, tests/test_payments_e2e.py::test_webhook_with_a_bad_signature_is_400_and_credits_nothing, tests/test_payments.py::test_344_an_event_stored_but_not_processed_is_recovered
 - Issue: #297
 
 ### BILL-022: External money effects go through the outbox
@@ -259,7 +259,7 @@ Note: The vendor cap is enforced on every vendor call and modelled by `formal/pa
 
 - Principle: P7
 - Status: partial
-- Verified by: tests/test_vendor_registry.py::test_limits_have_alpha_defaults_and_every_change_is_audited, tests/test_vendor_registry.py::test_vendor_cap_counts_pending_exposure, tests/test_vendor_registry.py::test_vendor_cap_holds_under_concurrency, tests/test_vendor_registry.py::test_absorbed_cost_cap_is_platform_wide, tests/test_vendor_route_e2e.py::test_the_vendor_daily_cap_refuses_before_any_hold_or_call, tests/test_vendor_route_e2e.py::test_admin_can_read_and_change_limits_with_an_audit_row, tests/test_payments.py::test_funding_respects_the_account_balance_cap, tests/test_vendor_route_e2e.py::test_343_vendor_concurrency_limit_is_enforced
+- Verified by: tests/test_vendor_registry.py::test_limits_have_alpha_defaults_and_every_change_is_audited, tests/test_vendor_registry.py::test_vendor_cap_counts_pending_exposure, tests/test_vendor_registry.py::test_vendor_cap_holds_under_concurrency, tests/test_vendor_registry.py::test_absorbed_cost_cap_is_platform_wide, tests/test_vendor_route_e2e.py::test_the_vendor_daily_cap_refuses_before_any_hold_or_call, tests/test_vendor_route_e2e.py::test_admin_can_read_and_change_limits_with_an_audit_row, tests/test_payments.py::test_funding_respects_the_account_balance_cap, tests/test_vendor_route_e2e.py::test_343_vendor_concurrency_limit_is_enforced, tests/test_payments.py::test_344_open_checkouts_count_against_the_balance_cap, tests/test_payments.py::test_344_concurrent_checkouts_cannot_pass_the_cap_together
 - Issue: #297
 
 ### BILL-025: Live and test money never mix

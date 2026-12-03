@@ -106,10 +106,19 @@ class Limits:
     # --- account balance cap -----------------------------------------------------------
 
     def payment_allowed(self, account_id: str, amount_micro: int, *, mode: str) -> bool:
+        """Paid credit + every open checkout + this one stays within the cap (BILL-024).
+
+        Call inside the transaction that records the new order: the advisory lock
+        serializes two checkouts for one account, so they cannot both pass.
+        """
         with self.w._tx():
+            self._q("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"balance-cap:{mode}:{account_id}",))
             paid = self._q("SELECT COALESCE(SUM(remaining_micro), 0) AS s FROM funding_lots "
                            "WHERE account_id = %s AND kind = 'paid'", (account_id,)).fetchone()["s"]
-            return int(paid) + amount_micro <= self.get("account_balance_micro", mode)
+            pending = self._q("SELECT COALESCE(SUM(amount_micro), 0) AS s FROM funding_orders "
+                              "WHERE account_id = %s AND status IN ('created', 'open')",
+                              (account_id,)).fetchone()["s"]
+            return int(paid) + int(pending) + amount_micro <= self.get("account_balance_micro", mode)
 
     # --- absorbed-cost cap (platform-wide) -----------------------------------------------
 

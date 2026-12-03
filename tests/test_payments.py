@@ -310,3 +310,53 @@ def test_dispute_close_before_open_is_applied_once_in_order(pay, stripe):
     webhook(pay, dispute)
     pay.replay_deferred()
     assert pay.wallet.balances("alice")["paid"] == 6_000_000
+
+
+# --- #344 review --------------------------------------------------------------------
+
+def test_344_open_checkouts_count_against_the_balance_cap(pay, stripe):
+    """BILL-024: two open $15 checkouts cannot both pass a $20 cap."""
+    Limits(pay.wallet).set("account_balance_micro", "test", 20_000_000, actor="t")
+    first = pay.create_funding("alice", 15_000_000, rail="stripe")
+    with pytest.raises(PaymentError, match="balance cap"):
+        pay.create_funding("alice", 15_000_000, rail="stripe")
+    assert webhook(pay, stripe.complete_checkout(first.rail_ref)) == "processed"
+    pay.create_funding("alice", 5_000_000, rail="stripe")  # paid 15 + open 5 = 20: allowed
+
+
+def test_344_an_expired_checkout_frees_its_cap_headroom(pay, stripe):
+    Limits(pay.wallet).set("account_balance_micro", "test", 20_000_000, actor="t")
+    first = pay.create_funding("alice", 15_000_000, rail="stripe")
+    assert webhook(pay, stripe.expire_checkout(first.rail_ref)) == "processed"
+    pay.create_funding("alice", 15_000_000, rail="stripe")
+
+
+def test_344_concurrent_checkouts_cannot_pass_the_cap_together(pay):
+    Limits(pay.wallet).set("account_balance_micro", "test", 20_000_000, actor="t")
+
+    def try_one(_):
+        try:
+            pay.create_funding("alice", 15_000_000, rail="stripe")
+            return "ok"
+        except PaymentError:
+            return "refused"
+
+    with ThreadPoolExecutor(4) as pool:
+        results = list(pool.map(try_one, range(4)))
+    assert results.count("ok") == 1
+
+
+def test_344_an_event_stored_but_not_processed_is_recovered(pay, stripe):
+    """A crash after the inbox insert must not lose the payment (BILL-021)."""
+    order = pay.create_funding("alice", 10_000_000, rail="stripe")
+    event = stripe.complete_checkout(order.rail_ref)
+    real = pay._process
+    pay._process = lambda *a, **k: (_ for _ in ()).throw(SystemExit("crash after the insert"))
+    with pytest.raises(SystemExit):
+        webhook(pay, event)
+    pay._process = real
+    assert webhook(pay, event) == "duplicate"  # Stripe's retry
+    assert pay.wallet.balances("alice")["paid"] == 0
+    assert pay.replay_pending(stale_after=0) == 1  # the background loop picks it up
+    assert pay.wallet.balances("alice")["paid"] == 10_000_000
+    assert pay.replay_pending(stale_after=0) == 0  # processed once

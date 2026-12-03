@@ -30,6 +30,8 @@ from .wallet import InsufficientFunds, Wallet
 
 OUTBOX_MAX_ATTEMPTS = 10
 OUTBOX_BACKOFF = 30.0
+# A stored event still 'received' after this long was left by a stopped process.
+RECEIVED_STALE_SECONDS = 60.0
 
 
 class PaymentError(Exception):
@@ -70,11 +72,12 @@ class PaymentService:
             raise PaymentError("amount must be a positive whole number of cents")
         if self.admission_blocked(account_id):
             raise PaymentError("account is blocked by an open payment dispute")
-        if not self.limits.payment_allowed(account_id, amount_micro, mode=self.mode):
-            raise PaymentError("this payment would pass the account balance cap")
         order_id = "ord_" + secrets.token_hex(12)
         rail_amount = r.from_micro(amount_micro)
         with self.wallet._tx():
+            # The check and the new order commit together, so open checkouts reserve cap headroom.
+            if not self.limits.payment_allowed(account_id, amount_micro, mode=self.mode):
+                raise PaymentError("this payment would pass the account balance cap")
             self._q("INSERT INTO funding_orders (order_id, account_id, mode, rail_id, amount_micro, rail_amount, "
                     "currency, created_at) VALUES (%s, %s, %s, %s, %s, %s, 'usd', %s)",
                     (order_id, account_id, self.mode, rail, amount_micro, rail_amount, time.time()))
@@ -133,11 +136,19 @@ class PaymentService:
             status = handler(rail_id, event) if handler else "ignored"
             return self._finish_event(rail_id, event.rail_event_id, status)
 
-    def replay_deferred(self) -> int:
-        """Process events that arrived before the event they depend on."""
+    def replay_pending(self, *, stale_after: float = RECEIVED_STALE_SECONDS, limit: int = 100) -> int:
+        """Process stored events that have no result yet. Returns how many reached one.
+
+        - `deferred`: arrived before the event it depends on.
+        - `received` and older than `stale_after`: stored, but the process stopped
+          before processing it. The rail's retry is answered "duplicate", so only
+          this loop can finish it. The handlers are idempotent, so a second run
+          of an event that did finish changes nothing.
+        """
         with self.wallet._tx():
-            rows = self._q("SELECT rail_id, payload FROM rail_events WHERE status = 'deferred' "
-                           "ORDER BY received_at").fetchall()
+            rows = self._q("SELECT rail_id, payload FROM rail_events "
+                           "WHERE status = 'deferred' OR (status = 'received' AND received_at <= %s) "
+                           "ORDER BY received_at LIMIT %s", (time.time() - stale_after, limit)).fetchall()
         done = 0
         for row in rows:
             # Verified when it arrived; the stored body is parsed, not re-verified.
@@ -145,6 +156,9 @@ class PaymentService:
             if self._process(row["rail_id"], event) != "deferred":
                 done += 1
         return done
+
+    def replay_deferred(self) -> int:
+        return self.replay_pending()
 
     def _on_funding_confirmed(self, rail_id: str, event) -> str:
         order = self._q("SELECT * FROM funding_orders WHERE order_id = %s AND rail_id = %s FOR UPDATE",
