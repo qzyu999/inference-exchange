@@ -135,6 +135,25 @@ async def get_balance(request: Request):
     consumer_id = resolve_private_caller(request)
 
     account = billing.get_or_create_consumer(consumer_id)
+    from .context import current
+    paid = current().requests
+    if paid is not None:
+        # On the paid path the wallet is the balance (decision 0009); the legacy
+        # columns would show a balance that no longer changes.
+        paid.ensure_account(consumer_id)
+        w = paid.wallet.balances(consumer_id)
+        return {
+            "consumer_id": consumer_id,
+            "mode": paid.mode,
+            "balance_usd": round(w["available"] / 1_000_000, 6),
+            "total_spent_usd": round(paid.wallet.spent(consumer_id) / 1_000_000, 6),
+            "held_usd": round(w["held"] / 1_000_000, 6),
+            "sponsored_usd": round(w["sponsored"] / 1_000_000, 6),
+            "paid_usd": round(w["paid"] / 1_000_000, 6),
+            "refundable_usd": round(w["refundable"] / 1_000_000, 6),
+            "requests_made": account["requests_made"] if isinstance(account, dict) else 0,
+            "tokens_consumed": account["tokens_consumed"] if isinstance(account, dict) else 0,
+        }
     if isinstance(account, dict):
         return {
             "consumer_id": consumer_id,
@@ -187,8 +206,12 @@ async def get_history(request: Request):
     # Fetch per-user transactions
     rows = store.list_consumer_transactions(consumer_id, limit=50)
 
+    from .context import current
+    svc = current().requests
+    paid = _paid_history(svc, consumer_id) if svc is not None else []
+
     return {
-        "transactions": [
+        "transactions": sorted(paid + [
             {
                 "request_id": dict(r)["request_id"][:8],
                 "full_request_id": dict(r)["request_id"],
@@ -219,8 +242,29 @@ async def get_history(request: Request):
                 "timestamp": dict(r)["timestamp"],
             }
             for r in rows
-        ]
+        ], key=lambda t: t["timestamp"], reverse=True)[:50]
     }
+
+
+def _paid_history(svc, consumer_id: str) -> list[dict]:
+    """Paid-path charges from the wallet, in the same shape as legacy rows (BILL-009)."""
+    import json as _json
+
+    out = []
+    for r in svc.wallet.charge_history(consumer_id, limit=50):
+        usage = _json.loads(r["receipt"]) if r["receipt"] else {}
+        prompt, completion = usage.get("prompt_tokens") or 0, usage.get("completion_tokens") or 0
+        out.append({
+            "request_id": r["request_id"][:8], "full_request_id": r["request_id"],
+            "model": r["model"], "requested_model": r["model"], "served_model": None,
+            "provider_name": r["route_name"] or "", "input_tokens": prompt, "output_tokens": completion,
+            "cached_tokens": usage.get("cached_tokens") or 0, "tokens": prompt + completion,
+            "cost_usd": round(r["charge_micro"] / 1_000_000, 6), "cost_micro": r["charge_micro"],
+            "provider_earning_micro": int(r["earning"]), "platform_fee_micro": int(r["fee"]),
+            "minimum_applied": bool(usage.get("minimum_applied")),
+            "interrupted": bool(usage.get("interrupted")), "timestamp": r["finished_at"],
+        })
+    return out
 
 
 @router.get("/v1/exchange/depth")

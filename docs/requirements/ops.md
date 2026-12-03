@@ -114,6 +114,9 @@ MUST: After a restore, a failed integrity check or a ledger write failure, paid 
 
 MUST: A worker releases each live paid request after its deadline, with a guard on the phase and attempt. It does not wait for a restart. An alert fires if a hold stays live past the recovery window.
 
+Note: The paid path is on when the coordinator runs on PostgreSQL (decision 0008). Simulated alpha credit is test mode (decision 0010).
+
 - Principle: P7
-- Status: not-implemented
+- Status: implemented
+- Verified by: tests/test_paid_route_e2e.py::test_expiry_worker_releases_a_stuck_hold, tests/test_wallet.py::test_expire_releases_only_holds_past_their_deadline
 - Issue: #314

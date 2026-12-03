@@ -44,6 +44,7 @@ def test_history_marks_minimum_and_has_exact_split(client):
         assert t["cost_usd"] == t["cost_micro"] / 1_000_000
 
 
+@pytest.mark.sqlite_only  # legacy post-pay charge_request; the paid path is tests/test_wallet.py
 def test_accumulated_microcharges_reconcile_with_balance(client):
     c, cid = client
     store = dependencies.get_store()

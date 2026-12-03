@@ -6,8 +6,10 @@ formal/paid/Ledger.tla:
 | Method           | Ledger.tla | Guard                                            |
 |------------------|------------|--------------------------------------------------|
 | `reserve`        | Reserve    | account lots locked; free funds >= amount        |
+| `resize`         | Resize     | request held; free funds + own hold >= amount    |
 | `settle`         | Settle     | compare-and-set phase held -> charged            |
 | `release`        | Release    | compare-and-set phase held -> released           |
+| `expire`         | Release    | held and past its deadline (OPS-013)             |
 | `credit_payment` | (funding)  | UNIQUE (rail_id, rail_ref); mode matches         |
 
 Each command takes its own connection from a pool and runs in one
@@ -20,6 +22,7 @@ Draw order is sponsored credit first, then paid lots oldest first (D2).
 from __future__ import annotations
 
 import threading
+import json
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -33,6 +36,13 @@ from ..pg_schema import migrate
 REVENUE = "platform:revenue"
 GRANTS = "platform:sponsor_grants"
 CLEARING = "rail:{rail}"
+PAYABLE = "provider:{principal}:payable"
+# The platform keeps this share of a provider's charge, rounded down (Store.PLATFORM_FEE_PERCENT).
+PLATFORM_FEE_PERCENT = 10
+
+
+def platform_fee(amount: int) -> int:
+    return amount * PLATFORM_FEE_PERCENT // 100
 
 
 class WalletError(Exception):
@@ -130,6 +140,30 @@ class Wallet:
                ORDER BY CASE kind WHEN 'sponsored' THEN 0 ELSE 1 END, lot_id
                FOR UPDATE""", (account_id,)).fetchall()
 
+    def _plan(self, account_id: str, amount: int, *, own: str | None = None) -> list[tuple[int, int]]:
+        """Lots to hold `amount` from, sponsored first (D2). `own`'s allocation counts as free."""
+        lots = self._lock_lots(account_id)
+        held = self._held_by_lot(account_id)
+        if own is not None:
+            for row in self._conn.execute(
+                    "SELECT lot_id, amount_micro FROM hold_allocations WHERE request_id = %s", (own,)):
+                held[row["lot_id"]] -= row["amount_micro"]
+        plan, need = [], amount
+        for lot in lots:
+            take = min(lot["remaining_micro"] - held.get(lot["lot_id"], 0), need)
+            if take > 0:
+                plan.append((lot["lot_id"], take))
+                need -= take
+            if need == 0:
+                return plan
+        raise InsufficientFunds(f"{account_id}: {amount - need} of {amount} micro-USD available")
+
+    def _allocate(self, request_id: str, plan: list[tuple[int, int]]) -> None:
+        self._conn.execute("DELETE FROM hold_allocations WHERE request_id = %s", (request_id,))
+        for lot_id, take in plan:
+            self._conn.execute("INSERT INTO hold_allocations (request_id, lot_id, amount_micro) VALUES (%s, %s, %s)",
+                               (request_id, lot_id, take))
+
     def _held_by_lot(self, account_id: str) -> dict[int, int]:
         rows = self._conn.execute(
             """SELECT a.lot_id, SUM(a.amount_micro) AS held FROM hold_allocations a
@@ -161,6 +195,8 @@ class Wallet:
         with self._tx():
             if self._account_mode(account_id) != mode:
                 raise ModeMismatch(account_id)
+            # Serialize grants per key, so two first requests cannot both pass the check.
+            self._conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"{mode}:{key}",))
             if self._conn.execute("SELECT 1 FROM ledger_transactions WHERE mode = %s AND idempotency_key = %s",
                                   (mode, key)).fetchone():
                 return False
@@ -191,40 +227,50 @@ class Wallet:
 
     # --- the request lifecycle --------------------------------------------------
 
-    def reserve(self, request_id: str, account_id: str, amount: int, *, mode: str) -> None:
+    def reserve(self, request_id: str, account_id: str, amount: int, *, mode: str,
+                idempotency_key: str | None = None, body_hash: str | None = None,
+                deadline_at: float | None = None) -> None:
         """Hold `amount` across the account's lots, sponsored first (Ledger.tla Reserve)."""
         if amount <= 0:
             raise WalletError("hold must be positive")
         with self._tx():
             if self._account_mode(account_id) != mode:
                 raise ModeMismatch(f"{account_id} is not a {mode} account")
-            lots = self._lock_lots(account_id)
+            plan = self._plan(account_id, amount)  # locks the account's lots first
             if self._conn.execute("SELECT 1 FROM paid_requests WHERE request_id = %s", (request_id,)).fetchone():
                 raise WalletError(f"request {request_id} already exists")
-            held = self._held_by_lot(account_id)
-            plan, need = [], amount
-            for lot in lots:
-                free = lot["remaining_micro"] - held.get(lot["lot_id"], 0)
-                take = min(free, need)
-                if take > 0:
-                    plan.append((lot["lot_id"], take))
-                    need -= take
-                if need == 0:
-                    break
-            if need:
-                raise InsufficientFunds(f"{account_id}: {amount - need} of {amount} micro-USD available")
+            if idempotency_key is not None and self._conn.execute(
+                    "SELECT 1 FROM paid_requests WHERE account_id = %s AND idempotency_key = %s",
+                    (account_id, idempotency_key)).fetchone():
+                raise WalletError("idempotency key already used")
             self._conn.execute(
-                "INSERT INTO paid_requests (request_id, account_id, mode, phase, hold_micro, created_at) "
-                "VALUES (%s, %s, %s, 'held', %s, %s)", (request_id, account_id, mode, amount, time.time()))
-            for lot_id, take in plan:
-                self._conn.execute("INSERT INTO hold_allocations (request_id, lot_id, amount_micro) VALUES (%s, %s, %s)",
-                                   (request_id, lot_id, take))
+                "INSERT INTO paid_requests (request_id, account_id, mode, phase, hold_micro, created_at, "
+                "idempotency_key, body_hash, deadline_at) VALUES (%s, %s, %s, 'held', %s, %s, %s, %s, %s)",
+                (request_id, account_id, mode, amount, time.time(), idempotency_key, body_hash, deadline_at))
+            self._allocate(request_id, plan)
 
-    def settle(self, request_id: str, charge: int) -> Settled | None:
+    def resize(self, request_id: str, amount: int) -> None:
+        """Replace a live hold with `amount`, for a retry on another route (Ledger.tla Resize)."""
+        if amount <= 0:
+            raise WalletError("hold must be positive")
+        with self._tx():
+            req = self._conn.execute(
+                "SELECT account_id FROM paid_requests WHERE request_id = %s AND phase = 'held' FOR UPDATE",
+                (request_id,)).fetchone()
+            if req is None:
+                raise WalletError(f"request {request_id} is not held")
+            plan = self._plan(req["account_id"], amount, own=request_id)
+            self._conn.execute("UPDATE paid_requests SET hold_micro = %s WHERE request_id = %s", (amount, request_id))
+            self._allocate(request_id, plan)
+
+    def settle(self, request_id: str, charge: int, *, receipt: dict | None = None,
+               provider: str | None = None) -> Settled | None:
         """Charge at most the hold, drawn from the allocation (Ledger.tla Settle).
 
-        Returns None when the request is not held: a duplicate, late or released
-        request changes nothing (TerminalStable).
+        With `provider` (a stable billing principal), the charge splits into the
+        provider's earning and the platform fee (FeeSplit). Without one, as for a
+        vendor, all of it is platform revenue. Returns None when the request is
+        not held: a duplicate, late or released request changes nothing (TerminalStable).
         """
         with self._tx():
             # Lock order for every command on a request: the request row, then its
@@ -253,19 +299,33 @@ class Wallet:
                     left -= take
             phase = "charged" if amount > 0 else "released"
             changed = self._conn.execute(
-                "UPDATE paid_requests SET phase = %s, charge_micro = %s, excess_micro = %s, finished_at = %s "
-                "WHERE request_id = %s AND phase = 'held'",
-                (phase, amount, excess, time.time(), request_id)).rowcount
+                "UPDATE paid_requests SET phase = %s, charge_micro = %s, excess_micro = %s, finished_at = %s, "
+                "receipt = %s WHERE request_id = %s AND phase = 'held'",
+                (phase, amount, excess, time.time(), json.dumps(receipt) if receipt is not None else None,
+                 request_id)).rowcount
             if changed != 1:
                 raise WalletError("request changed during settle")
             self._conn.execute("DELETE FROM hold_allocations WHERE request_id = %s", (request_id,))
             if amount:
-                lines.append((REVENUE + ":" + req["mode"], None, amount))
-                self._post(req["mode"], "charge", f"charge:{request_id}", lines, request_id=request_id)
+                mode = req["mode"]
+                fee = platform_fee(amount) if provider else amount
+                if provider:  # BILL-010: the provider's earning is owed to its stable principal (simulated)
+                    payable = PAYABLE.format(principal=provider) + ":" + mode
+                    self._ledger_account(payable, mode, "provider_payable", provider)
+                    lines.append((payable, None, amount - fee))
+                lines.append((REVENUE + ":" + mode, None, fee))
+                self._post(mode, "charge", f"charge:{request_id}", lines, request_id=request_id)
+                if provider:
+                    self._conn.execute("UPDATE paid_requests SET provider_id = %s WHERE request_id = %s",
+                                       (provider, request_id))
             return Settled(charged=amount, excess=excess)
 
-    def release(self, request_id: str) -> bool:
-        """End a hold with no charge (Ledger.tla Release). False if it was not held."""
+    def release(self, request_id: str, *, reason: str | None = None) -> bool:
+        """End a hold with no charge (Ledger.tla Release). False if it was not held.
+
+        A `reason` records a reconciliation item in the same transaction, for a
+        possible upstream cost or invalid usage (BILL-017, BILL-023).
+        """
         with self._tx():
             req = self._conn.execute(
                 "SELECT account_id FROM paid_requests WHERE request_id = %s AND phase = 'held' FOR UPDATE",
@@ -277,9 +337,48 @@ class Wallet:
                 "UPDATE paid_requests SET phase = 'released', finished_at = %s WHERE request_id = %s",
                 (time.time(), request_id))
             self._conn.execute("DELETE FROM hold_allocations WHERE request_id = %s", (request_id,))
+            if reason:
+                self._conn.execute(
+                    "INSERT INTO reconciliation_items (request_id, reason, created_at) VALUES (%s, %s, %s) "
+                    "ON CONFLICT (request_id) DO NOTHING", (request_id, reason[:200], time.time()))
             return True
 
+    def expire(self, *, now: float | None = None, limit: int = 100) -> list[str]:
+        """Release held requests past their deadline (OPS-013). Safe on every replica."""
+        now = time.time() if now is None else now
+        with self._tx():
+            due = [r["request_id"] for r in self._conn.execute(
+                "SELECT request_id FROM paid_requests WHERE phase = 'held' AND deadline_at < %s "
+                "ORDER BY deadline_at LIMIT %s FOR UPDATE SKIP LOCKED", (now, limit))]
+        return [rid for rid in due if self.release(rid, reason="deadline_exceeded")]
+
     # --- reads ------------------------------------------------------------------
+
+    def find_by_key(self, account_id: str, key: str) -> dict | None:
+        with self._tx():
+            return self._conn.execute(
+                "SELECT request_id, body_hash, phase FROM paid_requests WHERE account_id = %s AND idempotency_key = %s",
+                (account_id, key)).fetchone()
+
+    def receipt(self, request_id: str) -> dict | None:
+        """The owner-visible record of a request (BILL-026). Never the completion."""
+        with self._tx():
+            row = self._conn.execute(
+                """SELECT r.request_id, r.account_id, r.mode, r.phase, r.hold_micro, r.charge_micro,
+                          r.excess_micro, r.created_at, r.finished_at, r.receipt, i.reason AS error
+                   FROM paid_requests r LEFT JOIN reconciliation_items i ON i.request_id = r.request_id
+                   WHERE r.request_id = %s""", (request_id,)).fetchone()
+        if row is None:
+            return None
+        out = dict(row)
+        out["usage"] = json.loads(out.pop("receipt")) if out.get("receipt") else None
+        return out
+
+    def reconciliation_items(self) -> list[dict]:
+        with self._tx():
+            return self._conn.execute(
+                "SELECT request_id, reason, status FROM reconciliation_items ORDER BY created_at, request_id"
+            ).fetchall()
 
     def balances(self, account_id: str) -> dict:
         with self._tx():
@@ -295,6 +394,48 @@ class Wallet:
         p_rem, p_held = by.get("paid", (0, 0))
         return {"sponsored": s_rem, "paid": p_rem, "held": s_held + p_held,
                 "available": s_rem + p_rem - s_held - p_held, "refundable": p_rem - p_held}
+
+    def spent(self, account_id: str) -> int:
+        """Everything the account was charged, from its postings."""
+        with self._tx():
+            row = self._conn.execute(
+                """SELECT COALESCE(SUM(-p.amount_micro), 0) AS s FROM postings p
+                   JOIN ledger_transactions t ON t.txn_id = p.txn_id AND t.kind = 'charge'
+                   JOIN ledger_accounts a ON a.ledger_account_id = p.ledger_account_id
+                   WHERE a.owner_id = %s AND a.kind IN ('customer_sponsored', 'customer_paid')""",
+                (account_id,)).fetchone()
+        return int(row["s"])
+
+    def provider_earnings(self, principal: str) -> int:
+        """Simulated earnings owed to a provider principal (BILL-010). No payouts exist yet."""
+        with self._tx():
+            row = self._conn.execute(
+                """SELECT COALESCE(SUM(p.amount_micro), 0) AS s FROM postings p
+                   JOIN ledger_accounts a ON a.ledger_account_id = p.ledger_account_id
+                   WHERE a.kind = 'provider_payable' AND a.owner_id = %s""", (principal,)).fetchone()
+        return int(row["s"])
+
+    def charge_history(self, account_id: str, limit: int = 50) -> list[dict]:
+        """The account's charged requests, newest first, with the fee split (BILL-009)."""
+        with self._tx():
+            return self._conn.execute(
+                """SELECT r.request_id, r.charge_micro, r.receipt, r.finished_at, r.provider_id,
+                          r.route_name, r.model,
+                          COALESCE(SUM(p.amount_micro) FILTER (WHERE a.kind = 'provider_payable'), 0) AS earning,
+                          COALESCE(SUM(p.amount_micro) FILTER (WHERE a.kind = 'platform_revenue'), 0) AS fee
+                   FROM paid_requests r
+                   JOIN ledger_transactions t ON t.request_id = r.request_id AND t.kind = 'charge'
+                   JOIN postings p ON p.txn_id = t.txn_id
+                   JOIN ledger_accounts a ON a.ledger_account_id = p.ledger_account_id
+                   WHERE r.account_id = %s AND r.phase = 'charged'
+                   GROUP BY r.request_id ORDER BY r.finished_at DESC LIMIT %s""",
+                (account_id, limit)).fetchall()
+
+    def describe(self, request_id: str, *, route_name: str, model: str) -> None:
+        """Record what the history shows for a request. Not money: called after admission."""
+        with self._tx():
+            self._conn.execute("UPDATE paid_requests SET route_name = %s, model = %s WHERE request_id = %s",
+                               (route_name, model, request_id))
 
     def lots(self, account_id: str) -> list[dict]:
         with self._tx():
@@ -364,12 +505,24 @@ class Wallet:
                    LEFT JOIN postings p ON p.txn_id = t.txn_id AND p.amount_micro > 0
                    GROUP BY r.request_id, r.charge_micro
                    HAVING COALESCE(SUM(p.amount_micro), 0) <> r.charge_micro""")]
-            revenue = q("""SELECT COALESCE(SUM(p.amount_micro), 0) AS s FROM postings p
-                           JOIN ledger_accounts a ON a.ledger_account_id = p.ledger_account_id
-                           WHERE a.kind = 'platform_revenue'""").fetchone()["s"]
+            # BooksBalance: revenue + provider payable = all charges (Ledger.tla).
+            credited = q("""SELECT COALESCE(SUM(p.amount_micro), 0) AS s FROM postings p
+                            JOIN ledger_transactions t ON t.txn_id = p.txn_id AND t.kind = 'charge'
+                            JOIN ledger_accounts a ON a.ledger_account_id = p.ledger_account_id
+                            WHERE a.kind IN ('platform_revenue', 'provider_payable')""").fetchone()["s"]
             charged = q("SELECT COALESCE(SUM(charge_micro), 0) AS s FROM paid_requests").fetchone()["s"]
-            if revenue != charged:
-                problems.append(f"books: revenue {revenue} != charges {charged}")
+            if credited != charged:
+                problems.append(f"books: revenue + payable {credited} != charges {charged}")
+            # FeeSplit: on a provider charge the platform keeps exactly the fee.
+            problems += [f"fee split {r['request_id']}" for r in q(
+                """SELECT r.request_id FROM paid_requests r
+                   JOIN ledger_transactions t ON t.request_id = r.request_id AND t.kind = 'charge'
+                   JOIN postings p ON p.txn_id = t.txn_id
+                   JOIN ledger_accounts a ON a.ledger_account_id = p.ledger_account_id
+                   WHERE r.provider_id IS NOT NULL
+                   GROUP BY r.request_id, r.charge_micro
+                   HAVING COALESCE(SUM(p.amount_micro) FILTER (WHERE a.kind = 'platform_revenue'), 0)
+                          <> r.charge_micro * %s / 100""", (PLATFORM_FEE_PERCENT,))]
         return problems
 
     def _unbalanced_for_test(self, account_id: str, lot_id: int) -> None:

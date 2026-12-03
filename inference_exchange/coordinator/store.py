@@ -270,6 +270,7 @@ class Store:
             from .db import PgConnection, redacted
             from .pg_schema import migrate
             self._db_path = None
+            self.database_url = target
             self._conn = PgConnection(target)
             migrate(self._conn)
             where = redacted(target)

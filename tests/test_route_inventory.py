@@ -38,6 +38,7 @@ ROUTES = {
     ("GET", "/v1/exchange/stats"): PUBLIC,
     ("GET", "/v1/exchange/usage"): ACCOUNT,
     ("GET", "/v1/exchange/traces/{request_id}"): ACCOUNT,
+    ("GET", "/v1/requests/{request_id}"): ACCOUNT,
     ("GET", "/v1/exchange/activity/recent"): ACCOUNT,
     ("GET", "/v1/exchange/activity/network"): PUBLIC,
     ("GET", "/v1/exchange/country-activity"): PUBLIC,  # GEO-001 suppressed daily totals

@@ -78,7 +78,7 @@ Note: This requirement does not change what the system charges. A decision to ch
 
 - Principle: P7
 - Status: implemented
-- Verified by: tests/test_billing_disclosure.py::test_billing_config_discloses_minimum, tests/test_billing_disclosure.py::test_history_marks_minimum_and_has_exact_split, tests/test_billing_disclosure.py::test_accumulated_microcharges_reconcile_with_balance, web/src/lib/money.test.mjs
+- Verified by: tests/test_billing_disclosure.py::test_billing_config_discloses_minimum, tests/test_billing_disclosure.py::test_history_marks_minimum_and_has_exact_split, tests/test_billing_disclosure.py::test_accumulated_microcharges_reconcile_with_balance, web/src/lib/money.test.mjs, tests/test_paid_route_e2e.py::test_342_paid_charges_appear_in_billing_history
 
 ### BILL-010: Provider earnings use the stable credential principal
 
@@ -88,7 +88,7 @@ MUST NOT: A migration automatically merge old `provider-N` balances or assign th
 
 - Principle: P7
 - Status: implemented
-- Verified by: tests/test_provider_billing_identity.py::test_two_credentials_same_display_name_never_cross_credit, tests/test_provider_billing_identity.py::test_legacy_migration_is_idempotent_and_preserves_balances
+- Verified by: tests/test_provider_billing_identity.py::test_two_credentials_same_display_name_never_cross_credit, tests/test_provider_billing_identity.py::test_legacy_migration_is_idempotent_and_preserves_balances, tests/test_paid_route_e2e.py::test_342_settlement_credits_the_provider_and_the_platform_fee
 - Issue: #136
 
 ### BILL-011: Private provider earnings are exact simulated credits
@@ -142,57 +142,66 @@ These requirements apply to paid-path accounts in live mode and test mode (decis
 MUST: Each money event is one ledger transaction with a unique idempotency key. Its postings are integer micro-USD and sum to zero. The database rejects a commit where they do not.
 MUST NOT: The system update or delete a posting. A correction is a new transaction.
 
-Note: `paid/wallet.py` implements this on PostgreSQL, modelled by `formal/paid/Ledger.tla`. It is partial until slice 5 routes paid requests through the wallet.
+Note: The paid path is on when the coordinator runs on PostgreSQL (decision 0008). Simulated alpha credit is test mode (decision 0010).
 
 - Principle: P7
-- Status: partial
-- Verified by: tests/test_wallet.py::test_every_transaction_sums_to_zero_and_postings_are_immutable, tests/test_wallet.py::test_database_rejects_an_unbalanced_transaction, tests/test_wallet.py::test_multi_lot_charge_is_one_transaction_with_a_line_per_lot
+- Status: implemented
+- Verified by: tests/test_wallet.py::test_every_transaction_sums_to_zero_and_postings_are_immutable, tests/test_wallet.py::test_database_rejects_an_unbalanced_transaction, tests/test_wallet.py::test_multi_lot_charge_is_one_transaction_with_a_line_per_lot, tests/test_paid_route_e2e.py::test_json_request_is_held_then_charged_once_with_one_usage
 - Issue: #297
 
 ### BILL-015: A hold comes before dispatch
 
 MUST: Before the first upstream call, the system holds the maximum charge of the selected route in one transaction. If available funds do not cover it, the system returns HTTP 402 and calls no upstream.
 
-Note: `paid/wallet.py` implements this on PostgreSQL, modelled by `formal/paid/Ledger.tla`. It is partial until slice 5 routes paid requests through the wallet.
+Note: The paid path is on when the coordinator runs on PostgreSQL (decision 0008). Simulated alpha credit is test mode (decision 0010).
 
 - Principle: P7
-- Status: partial
-- Verified by: tests/test_wallet.py::test_reserve_without_funds_raises_and_writes_nothing, tests/test_wallet.py::test_concurrent_reserves_never_overspend
+- Status: implemented
+- Verified by: tests/test_wallet.py::test_reserve_without_funds_raises_and_writes_nothing, tests/test_wallet.py::test_concurrent_reserves_never_overspend, tests/test_paid_route_e2e.py::test_no_funds_is_402_and_the_provider_gets_nothing, tests/test_paid_route_e2e.py::test_concurrent_requests_at_low_balance_never_overspend, tests/test_request_service.py::test_hold_is_the_bound_before_dispatch
 - Issue: #297
 
 ### BILL-016: One charge per request, within its hold
 
 MUST: A paid request has at most one charge. Only the active attempt, from the session that received it, can settle it. The charge is not more than the hold.
 
-Note: `paid/wallet.py` implements this on PostgreSQL, modelled by `formal/paid/Ledger.tla`. It is partial until slice 5 routes paid requests through the wallet.
+Note: The paid path is on when the coordinator runs on PostgreSQL (decision 0008). Simulated alpha credit is test mode (decision 0010).
 
 - Principle: P7
-- Status: partial
-- Verified by: tests/test_wallet.py::test_settle_caps_at_the_hold_and_reports_the_excess, tests/test_wallet.py::test_settle_twice_or_after_release_changes_nothing, tests/test_wallet.py::test_concurrent_settle_and_release_one_wins
+- Status: implemented
+- Verified by: tests/test_wallet.py::test_settle_caps_at_the_hold_and_reports_the_excess, tests/test_wallet.py::test_settle_twice_or_after_release_changes_nothing, tests/test_wallet.py::test_concurrent_settle_and_release_one_wins, tests/test_request_service.py::test_duplicate_or_late_done_charges_once, tests/test_request_service.py::test_done_racing_client_gone_has_one_winner
 - Issue: #297
 
 ### BILL-017: Upstream usage is validated
 
 MUST: The system charges usage only if each count is a non-negative integer, cached tokens are not more than prompt tokens, completion tokens are not more than `max_tokens`, prompt tokens are not more than the input bound, and one terminal event reports it. Invalid usage is not charged. The hold is released and a reconciliation item records the reason.
 
+Note: The paid path is on when the coordinator runs on PostgreSQL (decision 0008). Simulated alpha credit is test mode (decision 0010).
+
 - Principle: P7, P3
-- Status: not-implemented
+- Status: implemented
+- Verified by: tests/test_paid_route_e2e.py::test_a_million_token_report_for_max_tokens_8_is_not_charged, tests/test_request_service.py::test_invalid_usage_releases_and_records_why
 - Issue: #297
 
 ### BILL-018: The input bound needs no tokenizer
 
 MUST: The input bound of a request is its prompt size in UTF-8 bytes plus a stated overhead for each message. A registered tokenizer for the exact model can give a lower bound. The hold uses the bound at the input rate.
 
+Note: The paid path is on when the coordinator runs on PostgreSQL (decision 0008). Simulated alpha credit is test mode (decision 0010).
+
 - Principle: P7
-- Status: not-implemented
+- Status: implemented
+- Verified by: tests/test_request_service.py::test_hold_is_the_bound_before_dispatch, tests/test_paid_policy_pricing.py::test_input_bound_is_never_below_any_byte_level_token_count, tests/test_paid_policy_pricing.py::test_input_bound_covers_role_text
 - Issue: #297
 
 ### BILL-019: Interrupted streams are billed by cause
 
 MUST: If the client ends a stream, the system charges the delivered lower bound: the count of content deltas that the client received at the output rate, plus the minimum input charge, not more than the hold. If a vendor, a provider or IE ends the stream, the system releases the hold. #332 reviews this rule.
 
+Note: The paid path is on when the coordinator runs on PostgreSQL (decision 0008). Simulated alpha credit is test mode (decision 0010).
+
 - Principle: P7
-- Status: not-implemented
+- Status: implemented
+- Verified by: tests/test_paid_route_e2e.py::test_client_that_leaves_mid_stream_pays_the_delivered_lower_bound, tests/test_paid_route_e2e.py::test_provider_error_mid_stream_is_free, tests/test_request_service.py::test_client_gone_before_any_output_is_free
 - Issue: #332
 
 ### BILL-020: Paid and sponsored credit stay separate
@@ -259,6 +268,9 @@ Note: `paid/wallet.py` implements this on PostgreSQL, modelled by `formal/paid/L
 
 MUST: Each paid response carries `X-IE-Request-Id` before any output. `GET /v1/requests/{id}` returns the owner's request phase and receipt, never the completion. A retry with the same `Idempotency-Key` and body returns the first outcome. The same key with a different body returns HTTP 422.
 
+Note: The paid path is on when the coordinator runs on PostgreSQL (decision 0008). Simulated alpha credit is test mode (decision 0010).
+
 - Principle: P7, P2
-- Status: not-implemented
+- Status: implemented
+- Verified by: tests/test_paid_route_e2e.py::test_lookup_shows_the_receipt_to_the_owner_only, tests/test_paid_route_e2e.py::test_retry_with_the_same_key_returns_the_first_outcome, tests/test_request_service.py::test_same_key_while_live_after_charge_and_after_release, tests/test_request_service.py::test_same_key_with_a_different_body_is_422, tests/test_request_service.py::test_concurrent_retries_with_one_key_hold_once, tests/test_paid_route_e2e.py::test_342_idempotent_replay_works_when_no_provider_is_connected, tests/test_paid_route_e2e.py::test_342_same_key_with_a_different_stream_flag_is_422
 - Issue: #297

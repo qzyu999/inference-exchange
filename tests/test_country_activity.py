@@ -78,6 +78,14 @@ def test_sdk_http_path_reads_country_and_resets_context(configured, monkeypatch)
         seen.append(geo.consumer_country.get())
         return {'ok': True}
     monkeypatch.setattr(ri, '_route_and_dispatch', dispatch)
+    from inference_exchange.coordinator import paid
+    import inference_exchange.coordinator.paid.route as paid_route
+
+    async def paid_dispatch(request, consumer_id, services, **kw):
+        return await dispatch(request, consumer_id)
+
+    monkeypatch.setattr(paid_route, 'paid_chat', paid_dispatch)  # same check on the paid path
+    assert paid
     client = TestClient(create_app())
     body = {'model': 'example-model', 'messages': [{'role': 'user', 'content': 'hello'}]}
     assert client.post('/v1/chat/completions', json=body, headers=dict(configured)).status_code == 200
