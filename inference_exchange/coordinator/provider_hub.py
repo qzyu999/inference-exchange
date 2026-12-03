@@ -442,6 +442,11 @@ class ProviderHub:
             pending.provider = None
             self._schedule_dispatch()
 
+    def release_reserved(self, provider: ConnectedProvider) -> None:
+        """Return a slot the scheduler reserved for a waiter that will not call start()."""
+        provider.active_requests = max(0, provider.active_requests - 1)
+        self._schedule_dispatch()
+
     def _schedule_dispatch(self) -> None:
         try:
             asyncio.get_running_loop()

@@ -81,34 +81,56 @@ async def paid_chat(request, consumer_id: str, services, *, idempotency_key: str
     """Serve one paid chat request. `after_commit(outcome, provider, admitted)` runs telemetry."""
     hub, svc = services.hub, services.requests
     messages = [m.model_dump() for m in request.messages]
+    # The whole body, `stream` included, identifies a retry (BILL-026).
+    body = request.model_dump()
+    # A used key returns its first outcome before any routing, so it works with no provider online.
+    svc.ensure_account(consumer_id)
+    replayed = svc.replay(consumer_id, idempotency_key, body)
+    if replayed is not None:
+        return error_response(replayed.status, replayed.code, replayed.message,
+                              replayed.request_id, replayed.receipt)
 
     provider = hub.select_provider(
         request.model, preference=request.ocip_preference, min_confidence=request.ocip_min_confidence,
         max_price=request.ocip_max_price, session_id=request.ocip_session_id,
     )
+    reserved = False
     if provider is None:
         no_match = hub.explain_no_match(request.model, min_confidence=request.ocip_min_confidence,
                                         max_price=request.ocip_max_price)
-        code, message = (no_match["code"], no_match["message"]) if no_match else (
-            "no_provider_available", "Every matching provider is busy. Try again shortly.")
-        return error_response(503, code, message)
+        if no_match:  # ROUTE-010: no provider could ever serve it, so fail now
+            return error_response(503, no_match["code"], no_match["message"])
+        provider = await _wait_in_queue(hub, request, messages)  # compatible providers are busy
+        if isinstance(provider, JSONResponse):
+            return provider
+        reserved = True
 
     request_id = str(uuid.uuid4())
-    body = request.model_dump(exclude={"stream"})
     admitted = svc.admit(request_id=request_id, account_id=consumer_id, messages=messages,
                          max_tokens=request.max_tokens, rates=rates_of(provider),
                          idempotency_key=idempotency_key, body=body)
     if isinstance(admitted, Refused):
+        if reserved:
+            hub.release_reserved(provider)
         return error_response(admitted.status, admitted.code, admitted.message,
                               admitted.request_id, admitted.receipt)
+    svc.wallet.describe(request_id, route_name=provider.name, model=request.model)
 
     # Bind before the send; on a send failure, try one other provider (ROUTE-008).
     tried = set()
     while True:
         tried.add(provider.provider_id)
-        queue = hub.start(request_id, provider)
         try:
-            await hub.send_to_provider(provider, _inference_request(request_id, request, provider, messages))
+            frame = _inference_request(request_id, request, provider, messages)  # before the bind: holds no slot
+        except Exception:
+            if reserved:
+                hub.release_reserved(provider)
+            svc.on_failure(admitted, "request_preparation_failed")
+            raise
+        queue = hub.start(request_id, provider, reserved=reserved)
+        reserved = False
+        try:
+            await hub.send_to_provider(provider, frame)
             break
         except Exception as exc:
             hub.finish(request_id)
@@ -127,6 +149,38 @@ async def paid_chat(request, consumer_id: str, services, *, idempotency_key: str
     if request.stream:
         return await _stream(request, request_id, admitted, provider, queue, hub, svc, after_commit)
     return await _collect(request, request_id, admitted, provider, queue, hub, svc, after_commit)
+
+
+async def _wait_in_queue(hub, request, messages):
+    """Wait for a busy compatible provider (ROUTE-010). Returns it with its slot reserved, or a 503.
+
+    No hold exists yet, so a request that waits and then gives up costs nothing.
+    """
+    pending = hub.enqueue_request(
+        InferenceRequest(request_id=str(uuid.uuid4()), model=request.model, messages=messages),
+        model=request.model, preference=request.ocip_preference, min_confidence=request.ocip_min_confidence,
+        max_price=request.ocip_max_price, session_id=request.ocip_session_id,
+    ) if hub.pending_queue_size < hub.QUEUE_MAX_DEPTH else None
+    if pending is None:
+        return error_response(503, "queue_full", f"The request queue is full ({hub.QUEUE_MAX_DEPTH} pending).")
+    hub._schedule_dispatch()
+    try:
+        await asyncio.wait_for(pending.event.wait(), timeout=hub.QUEUE_TIMEOUT_SECONDS)
+    except asyncio.TimeoutError:
+        hub.abandon(pending)
+        return error_response(503, "queue_timeout",
+                              f"No provider was free after {hub.QUEUE_TIMEOUT_SECONDS:g}s. Try again shortly.")
+    except BaseException:
+        hub.abandon(pending)  # the client left while waiting
+        raise
+    if pending.cleared or pending.provider is None:
+        return error_response(503, "queue_cleared", "The request queue was cleared by an operator.")
+    return pending.provider
+
+
+def _principal(provider) -> str:
+    """The stable billing principal the provider's earning goes to (BILL-010)."""
+    return provider.billing_account_id or provider.provider_id
 
 
 def _safe(after_commit, *args):
@@ -149,7 +203,7 @@ async def _collect(request, request_id, admitted, provider, queue, hub, svc, aft
             if isinstance(msg, InferenceResponseChunk):
                 tokens.append(msg.token)
             elif isinstance(msg, InferenceDone):
-                outcome = svc.on_done(admitted, _usage_dict(msg))
+                outcome = svc.on_done(admitted, _usage_dict(msg), provider=_principal(provider))
             elif isinstance(msg, InferenceError):
                 outcome = svc.on_failure(admitted, msg.error)
     except BaseException:
@@ -202,7 +256,7 @@ async def _stream(request, request_id, admitted, provider, queue, hub, svc, afte
                         yield chunk({"content": msg.token}, msg.finish_reason)
                         delivered += 1  # counted only after it was handed to the client
                 elif isinstance(msg, InferenceDone):
-                    outcome = svc.on_done(admitted, _usage_dict(msg))
+                    outcome = svc.on_done(admitted, _usage_dict(msg), provider=_principal(provider))
                 elif isinstance(msg, InferenceError):
                     outcome = svc.on_failure(admitted, msg.error)
             if outcome.phase == "charged":
@@ -219,7 +273,7 @@ async def _stream(request, request_id, admitted, provider, queue, hub, svc, afte
                                      "code": outcome.error or "request_failed", "request_id": request_id}})
         except BaseException:
             if outcome is None:  # the client left mid-stream (BILL-019)
-                outcome = svc.on_client_gone(admitted, delivered)
+                outcome = svc.on_client_gone(admitted, delivered, provider=_principal(provider))
             raise
         finally:
             await hub.cancel(request_id)

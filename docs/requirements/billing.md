@@ -78,7 +78,7 @@ Note: This requirement does not change what the system charges. A decision to ch
 
 - Principle: P7
 - Status: implemented
-- Verified by: tests/test_billing_disclosure.py::test_billing_config_discloses_minimum, tests/test_billing_disclosure.py::test_history_marks_minimum_and_has_exact_split, tests/test_billing_disclosure.py::test_accumulated_microcharges_reconcile_with_balance, web/src/lib/money.test.mjs
+- Verified by: tests/test_billing_disclosure.py::test_billing_config_discloses_minimum, tests/test_billing_disclosure.py::test_history_marks_minimum_and_has_exact_split, tests/test_billing_disclosure.py::test_accumulated_microcharges_reconcile_with_balance, web/src/lib/money.test.mjs, tests/test_paid_route_e2e.py::test_342_paid_charges_appear_in_billing_history
 
 ### BILL-010: Provider earnings use the stable credential principal
 
@@ -88,7 +88,7 @@ MUST NOT: A migration automatically merge old `provider-N` balances or assign th
 
 - Principle: P7
 - Status: implemented
-- Verified by: tests/test_provider_billing_identity.py::test_two_credentials_same_display_name_never_cross_credit, tests/test_provider_billing_identity.py::test_legacy_migration_is_idempotent_and_preserves_balances
+- Verified by: tests/test_provider_billing_identity.py::test_two_credentials_same_display_name_never_cross_credit, tests/test_provider_billing_identity.py::test_legacy_migration_is_idempotent_and_preserves_balances, tests/test_paid_route_e2e.py::test_342_settlement_credits_the_provider_and_the_platform_fee
 - Issue: #136
 
 ### BILL-011: Private provider earnings are exact simulated credits
@@ -190,7 +190,7 @@ Note: The paid path is on when the coordinator runs on PostgreSQL (decision 0008
 
 - Principle: P7
 - Status: implemented
-- Verified by: tests/test_request_service.py::test_hold_is_the_bound_before_dispatch, tests/test_paid_policy_pricing.py::test_input_bound_is_never_below_any_byte_level_token_count
+- Verified by: tests/test_request_service.py::test_hold_is_the_bound_before_dispatch, tests/test_paid_policy_pricing.py::test_input_bound_is_never_below_any_byte_level_token_count, tests/test_paid_policy_pricing.py::test_input_bound_covers_role_text
 - Issue: #297
 
 ### BILL-019: Interrupted streams are billed by cause
@@ -272,5 +272,5 @@ Note: The paid path is on when the coordinator runs on PostgreSQL (decision 0008
 
 - Principle: P7, P2
 - Status: implemented
-- Verified by: tests/test_paid_route_e2e.py::test_lookup_shows_the_receipt_to_the_owner_only, tests/test_paid_route_e2e.py::test_retry_with_the_same_key_returns_the_first_outcome, tests/test_request_service.py::test_same_key_while_live_after_charge_and_after_release, tests/test_request_service.py::test_same_key_with_a_different_body_is_422, tests/test_request_service.py::test_concurrent_retries_with_one_key_hold_once
+- Verified by: tests/test_paid_route_e2e.py::test_lookup_shows_the_receipt_to_the_owner_only, tests/test_paid_route_e2e.py::test_retry_with_the_same_key_returns_the_first_outcome, tests/test_request_service.py::test_same_key_while_live_after_charge_and_after_release, tests/test_request_service.py::test_same_key_with_a_different_body_is_422, tests/test_request_service.py::test_concurrent_retries_with_one_key_hold_once, tests/test_paid_route_e2e.py::test_342_idempotent_replay_works_when_no_provider_is_connected, tests/test_paid_route_e2e.py::test_342_same_key_with_a_different_stream_flag_is_422
 - Issue: #297

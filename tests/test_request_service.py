@@ -16,7 +16,7 @@ pytestmark = [
 ]
 
 RATES = Rates(input="1", output="2")  # $1 / $2 per Mtok: 1 and 2 micro-USD per token
-MSG = [{"role": "user", "content": "hi"}]  # input bound = 2 bytes + 16 = 18 tokens
+MSG = [{"role": "user", "content": "hi"}]  # input bound = 4 + 2 bytes + 16 = 22 tokens
 
 
 @pytest.fixture
@@ -37,7 +37,7 @@ def admit(svc, rid="r1", acct="alice", max_tokens=100, **kw):
 def test_hold_is_the_bound_before_dispatch(svc):
     a = admit(svc)
     assert isinstance(a, Admitted)
-    assert a.hold == 18 * 1 + 100 * 2  # input bound at input rate + max_tokens at output rate
+    assert a.hold == 22 * 1 + 100 * 2  # input bound at input rate + max_tokens at output rate
     assert svc.wallet.balances("alice")["held"] == a.hold
 
 
@@ -143,7 +143,7 @@ def test_done_racing_client_gone_has_one_winner(svc):
 def test_reroute_resizes_or_releases(svc):
     a = admit(svc)
     dearer = svc.reroute(a, Rates(input="2", output="4"))
-    assert isinstance(dearer, Admitted) and dearer.hold == 18 * 2 + 100 * 4
+    assert isinstance(dearer, Admitted) and dearer.hold == 22 * 2 + 100 * 4
     assert svc.wallet.balances("alice")["held"] == dearer.hold
     impossible = svc.reroute(dearer, Rates(input="1000", output="1000"))
     assert isinstance(impossible, Refused) and impossible.status == 402
@@ -185,7 +185,7 @@ def test_concurrent_retries_with_one_key_hold_once(svc):
         results = list(pool.map(go, range(10)))
     assert sum(isinstance(r, Admitted) for r in results) == 1
     assert all(r.code == "request_in_progress" for r in results if isinstance(r, Refused))
-    assert svc.wallet.balances("alice")["held"] == 18 + 200
+    assert svc.wallet.balances("alice")["held"] == 22 + 200
 
 
 def test_lookup_is_owner_scoped(svc):

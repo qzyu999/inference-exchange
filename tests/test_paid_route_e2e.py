@@ -188,7 +188,7 @@ def test_concurrent_requests_at_low_balance_never_overspend(coord):
     svc = coord.services.requests
     svc.ensure_account("default-consumer")
     available = wallet(coord).balances("default-consumer")["available"]
-    per_request = 16 + 2 + 20 * 2  # input bound + max_tokens at the output rate, from the request below
+    per_request = 16 + 4 + 2 + 20 * 2  # input bound + max_tokens at the output rate, from the request below
     assert per_request < available
     from concurrent.futures import ThreadPoolExecutor
     with ThreadPoolExecutor(8) as pool:
@@ -266,3 +266,61 @@ def test_expiry_worker_releases_a_stuck_hold(coord):
                          messages=[{"role": "user", "content": "x"}], max_tokens=10, rates=Rates("1", "2"))
     wallet(coord)._sql("UPDATE paid_requests SET deadline_at = 1 WHERE request_id = %s", (admitted.request_id,))
     assert _wait(lambda: wallet(coord).request_state("stuck") == "released", timeout=15)
+
+
+# --- #342 review: queueing, provider credit, history, idempotency ------------------
+
+def test_342_busy_compatible_provider_queues_instead_of_503(coord):
+    """ROUTE-010: only a request that no provider could ever serve fails at once."""
+    p = provider(coord, lambda msg: [("sleep", 0.5), ("chunk", "a"), ("done", {"tokens_generated": 1})])
+    hub = coord.services.hub
+    busy = next(iter(hub._providers.values()))
+    busy.capabilities.max_concurrent = 1
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(2) as pool:
+        codes = sorted(pool.map(lambda _: chat(coord).status_code, range(2)))
+    assert codes == [200, 200]
+    assert len([m for m in p.received if m["type"] == "inference_request"]) == 2
+
+
+def test_342_settlement_credits_the_provider_and_the_platform_fee(coord):
+    """BILL-010: consumer debit = stable provider credit + platform fee."""
+    provider(coord, ok(usage={"input_tokens": 400, "tokens_generated": 300}))  # 400*1 + 300*2 = 1000
+    r = chat(coord, max_tokens=300, messages=[{"role": "user", "content": "x" * 380}])  # bound 400
+    assert r.status_code == 200, r.text
+    rid = r.headers["x-ie-request-id"]
+    lines = {row["kind"]: row["amount_micro"] for row in wallet(coord).postings_for_request(rid)
+             if row["amount_micro"] > 0}
+    assert lines == {"provider_payable": 900, "platform_revenue": 100}
+    principal = next(iter(coord.services.hub._providers.values())).billing_account_id
+    assert wallet(coord).provider_earnings(principal) == 900
+    assert wallet(coord).check_invariants() == []
+
+
+def test_342_paid_charges_appear_in_billing_history(coord):
+    """BILL-009: the history endpoint lists paid charges with exact amounts."""
+    provider(coord, ok(usage={"input_tokens": 400, "tokens_generated": 300}))
+    rid = chat(coord, max_tokens=300, messages=[{"role": "user", "content": "x" * 380}]).headers["x-ie-request-id"]
+    rows = httpx.get(f"{coord.base}/v1/exchange/history", headers=coord.headers).json()["transactions"]
+    row = next(r for r in rows if r["full_request_id"] == rid)
+    assert (row["cost_micro"], row["provider_earning_micro"], row["platform_fee_micro"]) == (1000, 900, 100)
+    assert (row["input_tokens"], row["output_tokens"], row["minimum_applied"]) == (400, 300, False)
+
+
+def test_342_idempotent_replay_works_when_no_provider_is_connected(coord):
+    """BILL-026: the first outcome is returned before any routing."""
+    provider(coord, ok())
+    first = chat(coord, headers={"idempotency-key": "k-replay"})
+    assert first.status_code == 200
+    for pid in list(coord.services.hub._providers):
+        coord.services.hub.disconnect_provider(pid)
+    again = chat(coord, headers={"idempotency-key": "k-replay"})
+    assert again.status_code == 409 and again.json()["error"]["code"] == "request_completed"
+    assert again.headers["x-ie-request-id"] == first.headers["x-ie-request-id"]
+
+
+def test_342_same_key_with_a_different_stream_flag_is_422(coord):
+    provider(coord, ok())
+    assert chat(coord, headers={"idempotency-key": "k-stream"}).status_code == 200
+    other = chat(coord, headers={"idempotency-key": "k-stream"}, stream=True)
+    assert other.status_code == 422 and other.json()["error"]["code"] == "idempotency_key_reused"

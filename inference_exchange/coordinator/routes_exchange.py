@@ -206,8 +206,12 @@ async def get_history(request: Request):
     # Fetch per-user transactions
     rows = store.list_consumer_transactions(consumer_id, limit=50)
 
+    from .context import current
+    svc = current().requests
+    paid = _paid_history(svc, consumer_id) if svc is not None else []
+
     return {
-        "transactions": [
+        "transactions": sorted(paid + [
             {
                 "request_id": dict(r)["request_id"][:8],
                 "full_request_id": dict(r)["request_id"],
@@ -238,8 +242,29 @@ async def get_history(request: Request):
                 "timestamp": dict(r)["timestamp"],
             }
             for r in rows
-        ]
+        ], key=lambda t: t["timestamp"], reverse=True)[:50]
     }
+
+
+def _paid_history(svc, consumer_id: str) -> list[dict]:
+    """Paid-path charges from the wallet, in the same shape as legacy rows (BILL-009)."""
+    import json as _json
+
+    out = []
+    for r in svc.wallet.charge_history(consumer_id, limit=50):
+        usage = _json.loads(r["receipt"]) if r["receipt"] else {}
+        prompt, completion = usage.get("prompt_tokens") or 0, usage.get("completion_tokens") or 0
+        out.append({
+            "request_id": r["request_id"][:8], "full_request_id": r["request_id"],
+            "model": r["model"], "requested_model": r["model"], "served_model": None,
+            "provider_name": r["route_name"] or "", "input_tokens": prompt, "output_tokens": completion,
+            "cached_tokens": usage.get("cached_tokens") or 0, "tokens": prompt + completion,
+            "cost_usd": round(r["charge_micro"] / 1_000_000, 6), "cost_micro": r["charge_micro"],
+            "provider_earning_micro": int(r["earning"]), "platform_fee_micro": int(r["fee"]),
+            "minimum_applied": bool(usage.get("minimum_applied")),
+            "interrupted": bool(usage.get("interrupted")), "timestamp": r["finished_at"],
+        })
+    return out
 
 
 @router.get("/v1/exchange/depth")

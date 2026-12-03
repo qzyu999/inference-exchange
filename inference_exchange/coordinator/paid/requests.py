@@ -89,14 +89,22 @@ class RequestService:
             self.wallet.grant_sponsored(account_id, balance, key=f"{SPONSORED_GRANT_KEY}:{account_id}",
                                         mode=self.mode)
 
+    def replay(self, account_id: str, idempotency_key: str | None, body: dict | None) -> Refused | None:
+        """The first outcome for a used key, or None. The route asks before it routes (BILL-026)."""
+        if not idempotency_key:
+            return None
+        prior = self.wallet.find_by_key(account_id, idempotency_key)
+        if prior is None:
+            return None
+        return self._replay(prior, body_hash(body) if body is not None else None)
+
     def admit(self, *, request_id: str, account_id: str, messages: list[dict], max_tokens: int,
               rates: Rates, idempotency_key: str | None = None, body: dict | None = None) -> Admitted | Refused:
         self.ensure_account(account_id)
         digest = body_hash(body) if body is not None else None
-        if idempotency_key:
-            prior = self.wallet.find_by_key(account_id, idempotency_key)
-            if prior is not None:
-                return self._replay(prior, digest)
+        replayed = self.replay(account_id, idempotency_key, body)
+        if replayed is not None:
+            return replayed
         input_bound = pricing.input_bound(messages)
         hold = pricing.bound(input_tokens=input_bound, max_tokens=max_tokens, rates=rates)
         try:
@@ -144,7 +152,8 @@ class RequestService:
 
     # --- outcomes -----------------------------------------------------------------
 
-    def on_done(self, admitted: Admitted, raw_usage: dict) -> Outcome:
+    def on_done(self, admitted: Admitted, raw_usage: dict, *, provider: str | None = None) -> Outcome:
+        """`provider` is the stable billing principal that served it (BILL-010); None for a vendor."""
         usage = pricing.parse_usage(raw_usage, max_tokens=admitted.max_tokens, input_bound=admitted.input_bound)
         if isinstance(usage, pricing.InvalidUsage):
             reason = f"upstream_usage_invalid:{usage.reason}"
@@ -152,21 +161,22 @@ class RequestService:
                 return Outcome("released", error="upstream_usage_invalid")
             return Outcome("already_finished")
         bill = pricing.charge(usage, admitted.rates, admitted.hold)
-        settled = self.wallet.settle(admitted.request_id, bill.amount, receipt={
+        settled = self.wallet.settle(admitted.request_id, bill.amount, provider=provider, receipt={
             "prompt_tokens": usage.prompt_tokens, "completion_tokens": usage.completion_tokens,
             "cached_tokens": usage.cached_tokens,
+            "minimum_applied": pricing.raw_cost(usage, admitted.rates) < pricing.MIN_CHARGE_MICRO,
         })
         if settled is None:
             return Outcome("already_finished")
         return Outcome("charged", charge=settled.charged, excess=settled.excess + bill.excess, usage=usage)
 
-    def on_client_gone(self, admitted: Admitted, delivered_deltas: int) -> Outcome:
+    def on_client_gone(self, admitted: Admitted, delivered_deltas: int, *, provider: str | None = None) -> Outcome:
         """The client ended the stream: it pays the delivered lower bound (BILL-019)."""
         if delivered_deltas <= 0:
             return self.on_failure(admitted, "client_disconnected_before_output")
         amount = pricing.interrupted_charge(delivered_deltas=delivered_deltas, rates=admitted.rates,
                                             hold=admitted.hold)
-        settled = self.wallet.settle(admitted.request_id, amount, receipt={
+        settled = self.wallet.settle(admitted.request_id, amount, provider=provider, receipt={
             "prompt_tokens": None, "completion_tokens": delivered_deltas, "interrupted": True,
         })
         if settled is None:

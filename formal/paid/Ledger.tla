@@ -20,8 +20,12 @@ Owner(r) == r[1]
 Live == {"held"}
 Terminal == {"settled", "released"}
 
-VARIABLES remaining, alloc, hold, state, debit, revenue
-vars == <<remaining, alloc, hold, state, debit, revenue>>
+\* Platform fee of a charge, rounded down (Store.PLATFORM_FEE_PERCENT = 10).
+\* Modelled at 50% so that a charge of 1 or 2 has a nonzero fee and earning.
+Fee(amt) == amt \div 2
+
+VARIABLES remaining, alloc, hold, state, debit, revenue, payable, fee
+vars == <<remaining, alloc, hold, state, debit, revenue, payable, fee>>
 
 RECURSIVE SumF(_, _)
 SumF(f, S) == IF S = {} THEN 0
@@ -41,6 +45,8 @@ Init ==
   /\ state = [r \in Requests |-> "new"]
   /\ debit = [r \in Requests |-> Zero]
   /\ revenue = 0
+  /\ payable = 0
+  /\ fee = [r \in Requests |-> 0]
 
 \* Wallet.reserve: check free funds and allocate them, sponsored first.
 Reserve(r, amt) ==
@@ -51,7 +57,7 @@ Reserve(r, amt) ==
      /\ alloc' = [alloc EXCEPT ![r] = [k \in Kinds |-> IF k = "S" THEN s ELSE amt - s]]
      /\ hold' = [hold EXCEPT ![r] = amt]
      /\ state' = [state EXCEPT ![r] = "held"]
-     /\ UNCHANGED <<remaining, debit, revenue>>
+     /\ UNCHANGED <<remaining, debit, revenue, payable, fee>>
 
 \* Wallet.settle: compare-and-set on a held hold. The charge is capped at the
 \* hold and drawn from the allocation, sponsored first.
@@ -65,7 +71,9 @@ Settle(r, c) ==
      /\ debit' = [debit EXCEPT ![r] = d]
      /\ alloc' = [alloc EXCEPT ![r] = Zero]
      /\ state' = [state EXCEPT ![r] = "settled"]
-     /\ revenue' = revenue + amt
+     /\ fee' = [fee EXCEPT ![r] = Fee(amt)]
+     /\ revenue' = revenue + Fee(amt)
+     /\ payable' = payable + (amt - Fee(amt))
      /\ UNCHANGED hold
 
 \* Wallet.resize: a retry on another route replaces the hold in one step. The
@@ -79,14 +87,14 @@ Resize(r, amt) ==
      /\ freeS + freeP >= amt
      /\ alloc' = [alloc EXCEPT ![r] = [k \in Kinds |-> IF k = "S" THEN s ELSE amt - s]]
      /\ hold' = [hold EXCEPT ![r] = amt]
-     /\ UNCHANGED <<remaining, state, debit, revenue>>
+     /\ UNCHANGED <<remaining, state, debit, revenue, payable, fee>>
 
 \* Wallet.release: a held hold ends without a charge.
 Release(r) ==
   /\ state[r] = "held"
   /\ alloc' = [alloc EXCEPT ![r] = Zero]
   /\ state' = [state EXCEPT ![r] = "released"]
-  /\ UNCHANGED <<remaining, hold, debit, revenue>>
+  /\ UNCHANGED <<remaining, hold, debit, revenue, payable, fee>>
 
 Next == \E r \in Requests :
           \/ \E amt \in 1..MaxHold : Reserve(r, amt) \/ Resize(r, amt)
@@ -103,6 +111,8 @@ TypeOK ==
   /\ state \in [Requests -> {"new"} \cup Live \cup Terminal]
   /\ debit \in [Requests -> [Kinds -> 0..MaxHold]]
   /\ revenue \in Nat
+  /\ payable \in Nat
+  /\ fee \in [Requests -> 0..MaxHold]
 
 \* No lot goes negative and no lot is held beyond what it has.
 NoOverspend == \A a \in Accounts, k \in Kinds : remaining[a][k] >= 0 /\ Free(a, k) >= 0
@@ -113,8 +123,13 @@ Conservation ==
     /\ remaining[a]["S"] + Spent(a, "S") = Grant
     /\ remaining[a]["P"] + Spent(a, "P") = Paid
 
-\* Platform revenue equals the sum of all charges.
-BooksBalance == revenue = SumF([r \in Requests |-> Debit(r)], Requests)
+\* Every charge is split in full: the provider's earning plus the platform fee (BILL-010).
+BooksBalance == revenue + payable = SumF([r \in Requests |-> Debit(r)], Requests)
+
+\* The platform keeps exactly the fee of each charge; the rest is owed to the provider.
+FeeSplit ==
+  /\ revenue = SumF(fee, Requests)
+  /\ \A r \in Requests : fee[r] = Fee(Debit(r))
 
 \* A customer never pays more than the hold.
 ChargeWithinHold == \A r \in Requests : Debit(r) <= hold[r]

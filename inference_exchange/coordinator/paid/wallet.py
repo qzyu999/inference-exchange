@@ -36,6 +36,13 @@ from ..pg_schema import migrate
 REVENUE = "platform:revenue"
 GRANTS = "platform:sponsor_grants"
 CLEARING = "rail:{rail}"
+PAYABLE = "provider:{principal}:payable"
+# The platform keeps this share of a provider's charge, rounded down (Store.PLATFORM_FEE_PERCENT).
+PLATFORM_FEE_PERCENT = 10
+
+
+def platform_fee(amount: int) -> int:
+    return amount * PLATFORM_FEE_PERCENT // 100
 
 
 class WalletError(Exception):
@@ -256,11 +263,14 @@ class Wallet:
             self._conn.execute("UPDATE paid_requests SET hold_micro = %s WHERE request_id = %s", (amount, request_id))
             self._allocate(request_id, plan)
 
-    def settle(self, request_id: str, charge: int, *, receipt: dict | None = None) -> Settled | None:
+    def settle(self, request_id: str, charge: int, *, receipt: dict | None = None,
+               provider: str | None = None) -> Settled | None:
         """Charge at most the hold, drawn from the allocation (Ledger.tla Settle).
 
-        Returns None when the request is not held: a duplicate, late or released
-        request changes nothing (TerminalStable).
+        With `provider` (a stable billing principal), the charge splits into the
+        provider's earning and the platform fee (FeeSplit). Without one, as for a
+        vendor, all of it is platform revenue. Returns None when the request is
+        not held: a duplicate, late or released request changes nothing (TerminalStable).
         """
         with self._tx():
             # Lock order for every command on a request: the request row, then its
@@ -297,8 +307,17 @@ class Wallet:
                 raise WalletError("request changed during settle")
             self._conn.execute("DELETE FROM hold_allocations WHERE request_id = %s", (request_id,))
             if amount:
-                lines.append((REVENUE + ":" + req["mode"], None, amount))
-                self._post(req["mode"], "charge", f"charge:{request_id}", lines, request_id=request_id)
+                mode = req["mode"]
+                fee = platform_fee(amount) if provider else amount
+                if provider:  # BILL-010: the provider's earning is owed to its stable principal (simulated)
+                    payable = PAYABLE.format(principal=provider) + ":" + mode
+                    self._ledger_account(payable, mode, "provider_payable", provider)
+                    lines.append((payable, None, amount - fee))
+                lines.append((REVENUE + ":" + mode, None, fee))
+                self._post(mode, "charge", f"charge:{request_id}", lines, request_id=request_id)
+                if provider:
+                    self._conn.execute("UPDATE paid_requests SET provider_id = %s WHERE request_id = %s",
+                                       (provider, request_id))
             return Settled(charged=amount, excess=excess)
 
     def release(self, request_id: str, *, reason: str | None = None) -> bool:
@@ -383,8 +402,40 @@ class Wallet:
                 """SELECT COALESCE(SUM(-p.amount_micro), 0) AS s FROM postings p
                    JOIN ledger_transactions t ON t.txn_id = p.txn_id AND t.kind = 'charge'
                    JOIN ledger_accounts a ON a.ledger_account_id = p.ledger_account_id
-                   WHERE a.owner_id = %s""", (account_id,)).fetchone()
+                   WHERE a.owner_id = %s AND a.kind IN ('customer_sponsored', 'customer_paid')""",
+                (account_id,)).fetchone()
         return int(row["s"])
+
+    def provider_earnings(self, principal: str) -> int:
+        """Simulated earnings owed to a provider principal (BILL-010). No payouts exist yet."""
+        with self._tx():
+            row = self._conn.execute(
+                """SELECT COALESCE(SUM(p.amount_micro), 0) AS s FROM postings p
+                   JOIN ledger_accounts a ON a.ledger_account_id = p.ledger_account_id
+                   WHERE a.kind = 'provider_payable' AND a.owner_id = %s""", (principal,)).fetchone()
+        return int(row["s"])
+
+    def charge_history(self, account_id: str, limit: int = 50) -> list[dict]:
+        """The account's charged requests, newest first, with the fee split (BILL-009)."""
+        with self._tx():
+            return self._conn.execute(
+                """SELECT r.request_id, r.charge_micro, r.receipt, r.finished_at, r.provider_id,
+                          r.route_name, r.model,
+                          COALESCE(SUM(p.amount_micro) FILTER (WHERE a.kind = 'provider_payable'), 0) AS earning,
+                          COALESCE(SUM(p.amount_micro) FILTER (WHERE a.kind = 'platform_revenue'), 0) AS fee
+                   FROM paid_requests r
+                   JOIN ledger_transactions t ON t.request_id = r.request_id AND t.kind = 'charge'
+                   JOIN postings p ON p.txn_id = t.txn_id
+                   JOIN ledger_accounts a ON a.ledger_account_id = p.ledger_account_id
+                   WHERE r.account_id = %s AND r.phase = 'charged'
+                   GROUP BY r.request_id ORDER BY r.finished_at DESC LIMIT %s""",
+                (account_id, limit)).fetchall()
+
+    def describe(self, request_id: str, *, route_name: str, model: str) -> None:
+        """Record what the history shows for a request. Not money: called after admission."""
+        with self._tx():
+            self._conn.execute("UPDATE paid_requests SET route_name = %s, model = %s WHERE request_id = %s",
+                               (route_name, model, request_id))
 
     def lots(self, account_id: str) -> list[dict]:
         with self._tx():
@@ -454,12 +505,24 @@ class Wallet:
                    LEFT JOIN postings p ON p.txn_id = t.txn_id AND p.amount_micro > 0
                    GROUP BY r.request_id, r.charge_micro
                    HAVING COALESCE(SUM(p.amount_micro), 0) <> r.charge_micro""")]
-            revenue = q("""SELECT COALESCE(SUM(p.amount_micro), 0) AS s FROM postings p
-                           JOIN ledger_accounts a ON a.ledger_account_id = p.ledger_account_id
-                           WHERE a.kind = 'platform_revenue'""").fetchone()["s"]
+            # BooksBalance: revenue + provider payable = all charges (Ledger.tla).
+            credited = q("""SELECT COALESCE(SUM(p.amount_micro), 0) AS s FROM postings p
+                            JOIN ledger_transactions t ON t.txn_id = p.txn_id AND t.kind = 'charge'
+                            JOIN ledger_accounts a ON a.ledger_account_id = p.ledger_account_id
+                            WHERE a.kind IN ('platform_revenue', 'provider_payable')""").fetchone()["s"]
             charged = q("SELECT COALESCE(SUM(charge_micro), 0) AS s FROM paid_requests").fetchone()["s"]
-            if revenue != charged:
-                problems.append(f"books: revenue {revenue} != charges {charged}")
+            if credited != charged:
+                problems.append(f"books: revenue + payable {credited} != charges {charged}")
+            # FeeSplit: on a provider charge the platform keeps exactly the fee.
+            problems += [f"fee split {r['request_id']}" for r in q(
+                """SELECT r.request_id FROM paid_requests r
+                   JOIN ledger_transactions t ON t.request_id = r.request_id AND t.kind = 'charge'
+                   JOIN postings p ON p.txn_id = t.txn_id
+                   JOIN ledger_accounts a ON a.ledger_account_id = p.ledger_account_id
+                   WHERE r.provider_id IS NOT NULL
+                   GROUP BY r.request_id, r.charge_micro
+                   HAVING COALESCE(SUM(p.amount_micro) FILTER (WHERE a.kind = 'platform_revenue'), 0)
+                          <> r.charge_micro * %s / 100""", (PLATFORM_FEE_PERCENT,))]
         return problems
 
     def _unbalanced_for_test(self, account_id: str, lot_id: int) -> None:

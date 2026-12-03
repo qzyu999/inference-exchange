@@ -449,6 +449,8 @@ Worked example (sponsored first, D2). A customer has a sponsored lot S with 30 a
 
 The postings sum to zero. P keeps 90, and all 90 is refundable. S is empty and was never refundable.
 
+On an IE provider route, the same charge credits `provider_payable` of the provider's stable billing principal with 36 and `platform_revenue` with the 10% fee of 4, rounded down (BILL-010). The earning is simulated until payouts exist.
+
 Legacy `accounts` and `transactions` rows stay unchanged (BILL-010, BILL-012). The PostgreSQL migration copies them and reconciles row counts and balances. A paid account never uses `accounts.balance_micro`.
 
 Derived values:

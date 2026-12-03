@@ -291,7 +291,11 @@ ALTER TABLE paid_requests
     ADD COLUMN idempotency_key TEXT,
     ADD COLUMN body_hash TEXT,
     ADD COLUMN deadline_at DOUBLE PRECISION,
-    ADD COLUMN receipt TEXT;
+    ADD COLUMN receipt TEXT,
+    -- What the history shows for a charge (BILL-009): the route and the model.
+    ADD COLUMN provider_id TEXT,
+    ADD COLUMN route_name TEXT,
+    ADD COLUMN model TEXT;
 CREATE UNIQUE INDEX paid_requests_idempotency
     ON paid_requests (account_id, idempotency_key) WHERE idempotency_key IS NOT NULL;
 CREATE INDEX paid_requests_live_deadline ON paid_requests (deadline_at) WHERE phase = 'held';
