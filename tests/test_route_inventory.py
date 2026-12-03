@@ -75,6 +75,9 @@ ROUTES = {
     ("GET", "/v1/admin/account-actions"): ADMIN,
     ("GET", "/v1/admin/controls"): ADMIN,
     ("POST", "/v1/admin/controls"): ADMIN,
+    ("GET", "/v1/admin/limits"): ADMIN,
+    ("POST", "/v1/admin/limits"): ADMIN,
+    ("GET", "/v1/admin/vendors"): ADMIN,
     ("POST", "/v1/admin/queue/clear"): ADMIN,
     ("GET", "/v1/admin/provider-tokens"): ADMIN,
     ("POST", "/v1/admin/provider-tokens"): ADMIN,
@@ -92,6 +95,7 @@ BODIES = {
     "/v1/chat/completions": {"model": "route-inventory-test", "messages": [{"role": "user", "content": "x"}], "ocip_min_confidence": "open"},
     "/v1/confidential/infer": {"session_id": "s", "encrypted_envelope": {}},
     "/v1/admin/accounts/{user_id}/suspend": {"reason": "test", "days": 1},
+    "/v1/admin/limits": {"name": "vendor_daily_micro", "value_micro": 1},
 }
 
 

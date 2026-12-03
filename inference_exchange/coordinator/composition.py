@@ -46,6 +46,7 @@ class Services:
     # The paid path (#297 slice 5). None on SQLite: requests use the legacy
     # post-pay path until the database moves to PostgreSQL (decision 0008).
     requests: Any = None
+    vendors: Any = None  # hosted vendors (decision 0011); needs PostgreSQL
 
 
 def build_services(store: Store | None = None) -> Services:
@@ -79,8 +80,10 @@ def build_services(store: Store | None = None) -> Services:
             return account["balance_micro"] if account else None
 
         # Simulated alpha credit is test mode (decision 0010). Live mode starts with a payment rail.
-        services.requests = RequestService(Wallet(store.database_url), mode="test",
-                                           legacy_balance=legacy_balance)
+        from .supply.vendors.service import VendorService
+        wallet = Wallet(store.database_url)
+        services.requests = RequestService(wallet, mode="test", legacy_balance=legacy_balance)
+        services.vendors = VendorService(wallet)
     return services
 
 

@@ -77,6 +77,8 @@ class ChatCompletionRequest(BaseModel):
     ocip_max_price: float | None = None
     ocip_session_id: str | None = None
     ocip_consumer_public_key: str | None = None
+    # ROUTE-009: a hosted vendor serves this request only with explicit consent.
+    ocip_allow_external: bool = False
 
     @field_validator("ocip_min_confidence")
     @classmethod
