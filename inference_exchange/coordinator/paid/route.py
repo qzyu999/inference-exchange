@@ -90,6 +90,12 @@ async def paid_chat(request, consumer_id: str, services, *, idempotency_key: str
         return error_response(replayed.status, replayed.code, replayed.message,
                               replayed.request_id, replayed.receipt)
 
+
+    # D19: a dispute on spent credit stops paid admission for that account only.
+    if services.payments is not None and services.payments.admission_blocked(consumer_id):
+        return error_response(402, "account_blocked",
+                              "Paid requests are paused for this account while a payment dispute is resolved.")
+
     provider = hub.select_provider(
         request.model, preference=request.ocip_preference, min_confidence=request.ocip_min_confidence,
         max_price=request.ocip_max_price, session_id=request.ocip_session_id,

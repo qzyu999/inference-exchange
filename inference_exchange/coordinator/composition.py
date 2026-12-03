@@ -47,6 +47,7 @@ class Services:
     # post-pay path until the database moves to PostgreSQL (decision 0008).
     requests: Any = None
     vendors: Any = None  # hosted vendors (decision 0011); needs PostgreSQL
+    payments: Any = None  # payment rails (slice 7); needs PostgreSQL and a configured rail
 
 
 def build_services(store: Store | None = None) -> Services:
@@ -84,7 +85,31 @@ def build_services(store: Store | None = None) -> Services:
         wallet = Wallet(store.database_url)
         services.requests = RequestService(wallet, mode="test", legacy_balance=legacy_balance)
         services.vendors = VendorService(wallet)
+        services.payments = build_payments(wallet, mode=services.requests.mode)
     return services
+
+
+def build_payments(wallet, *, mode: str):
+    """Rails come from the environment: IE_STRIPE_SECRET_KEY and IE_STRIPE_WEBHOOK_SECRET.
+
+    Test mode accepts only `sk_test_` keys, so test traffic can never move real
+    money (decision 0010). IE_STRIPE_API_BASE points the adapter at a mock.
+    """
+    import os
+
+    from .paid.payments import PaymentService
+    from .paid.rails.stripe import DEFAULT_BASE, StripeRail
+
+    key, secret = os.environ.get("IE_STRIPE_SECRET_KEY", ""), os.environ.get("IE_STRIPE_WEBHOOK_SECRET", "")
+    if not key or not secret:
+        return None
+    if mode == "test" and not key.startswith("sk_test_"):
+        raise RuntimeError("Test mode needs a Stripe test key (sk_test_...)")
+    public = os.environ.get("IE_PUBLIC_URL", "https://example.invalid").rstrip("/")
+    rail = StripeRail(api_key=key, webhook_secret=secret,
+                      base_url=os.environ.get("IE_STRIPE_API_BASE", DEFAULT_BASE),
+                      success_url=f"{public}/billing?paid=1", cancel_url=f"{public}/billing?cancelled=1")
+    return PaymentService(wallet, {"stripe": rail}, mode=mode)
 
 
 class ServicesMiddleware:

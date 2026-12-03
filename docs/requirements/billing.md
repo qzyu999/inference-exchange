@@ -212,8 +212,8 @@ MUST NOT: A refund pay out sponsored credit or credit that a request holds.
 Note: `paid/wallet.py` implements this on PostgreSQL, modelled by `formal/paid/Ledger.tla`. It is partial until slice 5 routes paid requests through the wallet.
 
 - Principle: P7
-- Status: partial
-- Verified by: tests/test_wallet.py::test_reserve_draws_sponsored_first_then_oldest_paid, tests/test_wallet.py::test_sponsored_credit_is_never_refundable
+- Status: implemented
+- Verified by: tests/test_wallet.py::test_reserve_draws_sponsored_first_then_oldest_paid, tests/test_wallet.py::test_sponsored_credit_is_never_refundable, tests/test_payments.py::test_refund_never_pays_out_sponsored_or_held_credit, tests/test_payments.py::test_a_pending_refund_holds_its_credit_against_new_spend, tests/test_payments.py::test_refund_racing_spend_never_overdraws, tests/test_payments.py::test_a_refund_draws_from_the_lot_it_returns_to, tests/test_payments_e2e.py::test_pay_infer_partial_refund_reconciles
 - Issue: #297
 
 ### BILL-021: A payment credits once
@@ -223,16 +223,19 @@ MUST: A rail event is stored by `(rail_id, rail_event_id)` before it is processe
 Note: `paid/wallet.py` implements this on PostgreSQL, modelled by `formal/paid/Ledger.tla`. It is partial until slice 5 routes paid requests through the wallet.
 
 - Principle: P7
-- Status: partial
-- Verified by: tests/test_wallet.py::test_a_payment_credits_once
+- Status: implemented
+- Verified by: tests/test_wallet.py::test_a_payment_credits_once, tests/test_payments.py::test_checkout_credits_once_after_a_verified_webhook, tests/test_payments.py::test_concurrent_deliveries_of_one_event_credit_once, tests/test_payments.py::test_a_second_event_for_the_same_payment_credits_once, tests/test_payments.py::test_bad_signature_old_timestamp_and_unknown_order_never_credit, tests/test_payments.py::test_an_amount_or_currency_that_does_not_match_the_order_needs_review, tests/test_payments_e2e.py::test_webhook_with_a_bad_signature_is_400_and_credits_nothing, tests/test_payments.py::test_344_an_event_stored_but_not_processed_is_recovered
 - Issue: #297
 
 ### BILL-022: External money effects go through the outbox
 
 MUST: A refund or other external money effect starts only from a committed outbox row. The worker sends it with the IE ID as the idempotency key. Before a retry after the rail's idempotency window, the worker looks up the effect by the IE ID.
 
+Note: Modelled by `formal/paid/Refunds.tla`. Tested against a mock of the Stripe API; a run in Stripe test mode needs test keys.
+
 - Principle: P7
-- Status: not-implemented
+- Status: implemented
+- Verified by: tests/test_payments.py::test_lost_refund_reply_and_expired_key_still_refund_once, tests/test_payments.py::test_a_requeued_refund_that_already_succeeded_debits_once, tests/test_payments.py::test_a_crash_after_the_refund_commit_sends_on_the_next_run, tests/test_payments.py::test_rail_outage_leaves_the_refund_queued_then_sends
 - Issue: #297
 
 ### BILL-023: Every possibly-sent vendor call is tracked
@@ -256,7 +259,7 @@ Note: The vendor cap is enforced on every vendor call and modelled by `formal/pa
 
 - Principle: P7
 - Status: partial
-- Verified by: tests/test_vendor_registry.py::test_limits_have_alpha_defaults_and_every_change_is_audited, tests/test_vendor_registry.py::test_vendor_cap_counts_pending_exposure, tests/test_vendor_registry.py::test_vendor_cap_holds_under_concurrency, tests/test_vendor_registry.py::test_absorbed_cost_cap_is_platform_wide, tests/test_vendor_route_e2e.py::test_the_vendor_daily_cap_refuses_before_any_hold_or_call, tests/test_vendor_route_e2e.py::test_admin_can_read_and_change_limits_with_an_audit_row, tests/test_vendor_route_e2e.py::test_343_vendor_concurrency_limit_is_enforced
+- Verified by: tests/test_vendor_registry.py::test_limits_have_alpha_defaults_and_every_change_is_audited, tests/test_vendor_registry.py::test_vendor_cap_counts_pending_exposure, tests/test_vendor_registry.py::test_vendor_cap_holds_under_concurrency, tests/test_vendor_registry.py::test_absorbed_cost_cap_is_platform_wide, tests/test_vendor_route_e2e.py::test_the_vendor_daily_cap_refuses_before_any_hold_or_call, tests/test_vendor_route_e2e.py::test_admin_can_read_and_change_limits_with_an_audit_row, tests/test_payments.py::test_funding_respects_the_account_balance_cap, tests/test_vendor_route_e2e.py::test_343_vendor_concurrency_limit_is_enforced, tests/test_payments.py::test_344_open_checkouts_count_against_the_balance_cap, tests/test_payments.py::test_344_concurrent_checkouts_cannot_pass_the_cap_together
 - Issue: #297
 
 ### BILL-025: Live and test money never mix
@@ -265,8 +268,10 @@ MUST: Each account, key, lot, transaction, posting, request and rail event has o
 
 Note: `paid/wallet.py` implements this on PostgreSQL, modelled by `formal/paid/Ledger.tla`. It is partial until slice 5 routes paid requests through the wallet.
 
+Note: Test mode accepts only `sk_test_` Stripe keys, so test traffic cannot move real money. Live mode is not enabled: it needs owner approval of the pilot gates in #297.
+
 - Principle: P7, P6
-- Status: partial
+- Status: implemented
 - Verified by: tests/test_wallet.py::test_live_and_test_money_never_mix
 - Issue: #297
 

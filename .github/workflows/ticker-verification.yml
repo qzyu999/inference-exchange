@@ -27,6 +27,10 @@ jobs:
         run: python3 formal/paid/check_ledger.py /tmp/tla2tools.jar
       - name: Check vendor cap model and negative controls
         run: python3 formal/paid/check_vendorcap.py /tmp/tla2tools.jar
+      - name: Check refunds model and negative controls
+        run: python3 formal/paid/check_refunds.py /tmp/tla2tools.jar
+      - name: Check balance cap model and negative controls
+        run: python3 formal/paid/check_balancecap.py /tmp/tla2tools.jar
   browser:
     # Playwright 1.51 supports Ubuntu 24.04, but not the newer latest runner.
     runs-on: ubuntu-24.04

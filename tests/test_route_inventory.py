@@ -39,6 +39,11 @@ ROUTES = {
     ("GET", "/v1/exchange/usage"): ACCOUNT,
     ("GET", "/v1/exchange/traces/{request_id}"): ACCOUNT,
     ("GET", "/v1/requests/{request_id}"): ACCOUNT,
+    ("POST", "/v1/billing/checkout"): ACCOUNT,
+    ("GET", "/v1/billing/orders"): ACCOUNT,
+    ("POST", "/v1/billing/refunds"): ACCOUNT,
+    ("GET", "/v1/billing/refunds/{refund_id}"): ACCOUNT,
+    ("POST", "/v1/billing/webhooks/{rail_id}"): PUBLIC,
     ("GET", "/v1/exchange/activity/recent"): ACCOUNT,
     ("GET", "/v1/exchange/activity/network"): PUBLIC,
     ("GET", "/v1/exchange/country-activity"): PUBLIC,  # GEO-001 suppressed daily totals
@@ -96,6 +101,8 @@ BODIES = {
     "/v1/confidential/infer": {"session_id": "s", "encrypted_envelope": {}},
     "/v1/admin/accounts/{user_id}/suspend": {"reason": "test", "days": 1},
     "/v1/admin/limits": {"name": "vendor_daily_micro", "value_micro": 1},
+    "/v1/billing/checkout": {"amount_micro": 1000000},
+    "/v1/billing/refunds": {"amount_micro": 1000000},
 }
 
 
