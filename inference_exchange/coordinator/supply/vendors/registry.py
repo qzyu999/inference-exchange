@@ -66,13 +66,23 @@ class VendorRegistry:
             if not has_price_precision(price) or float(price) < 0:
                 raise ValueError(f"invalid price {price!r}")
         with self.w._tx():
-            self._q("""INSERT INTO vendor_routes (vendor_id, model, vendor_model, precision,
+            changed = self._q("""INSERT INTO vendor_routes (vendor_id, model, vendor_model, precision,
                                                   price_input, price_output, price_cache)
                        VALUES (%s, %s, %s, %s, %s, %s, %s)
                        ON CONFLICT (vendor_id, model) DO UPDATE SET vendor_model = EXCLUDED.vendor_model,
                          precision = EXCLUDED.precision, price_input = EXCLUDED.price_input,
-                         price_output = EXCLUDED.price_output, price_cache = EXCLUDED.price_cache""",
-                    (vendor_id, model, vendor_model, precision, price_input, price_output, price_cache))
+                         price_output = EXCLUDED.price_output, price_cache = EXCLUDED.price_cache
+                       WHERE (vendor_routes.vendor_model, vendor_routes.precision, vendor_routes.price_input,
+                              vendor_routes.price_output, vendor_routes.price_cache)
+                         IS DISTINCT FROM (EXCLUDED.vendor_model, EXCLUDED.precision, EXCLUDED.price_input,
+                                           EXCLUDED.price_output, EXCLUDED.price_cache)""",
+                              (vendor_id, model, vendor_model, precision, price_input, price_output,
+                               price_cache)).rowcount
+            if changed:
+                # A new or changed route has not passed the contract suite: withdraw the
+                # vendor until an operator approves it and the suite passes again.
+                self._q("UPDATE vendors SET approved = FALSE, contract_passed_at = NULL WHERE vendor_id = %s",
+                        (vendor_id,))
 
     def approve(self, vendor_id: str, *, approved: bool) -> None:
         with self.w._tx():

@@ -97,9 +97,9 @@ async def paid_chat(request, consumer_id: str, services, *, idempotency_key: str
     reserved = False
     if provider is None:
         # D11 node_preferred: IE providers first; a vendor only with consent (ROUTE-009).
-        vendor = services.vendors.choose(request) if services.vendors is not None else None
-        if vendor is not None:
-            return await _vendor_chat(request, consumer_id, services, vendor,
+        lease = services.vendors.choose(request) if services.vendors is not None else None
+        if lease is not None:
+            return await _vendor_chat(request, consumer_id, services, lease,
                                       idempotency_key=idempotency_key, after_commit=after_commit)
         no_match = hub.explain_no_match(request.model, min_confidence=request.ocip_min_confidence,
                                         max_price=request.ocip_max_price)
@@ -194,34 +194,78 @@ def _principal(provider) -> str | None:
     return provider.billing_account_id or provider.provider_id
 
 
-async def _vendor_chat(request, consumer_id, services, offer, *, idempotency_key, after_commit):
-    """One request on a hosted vendor. The attempt commits before the call (BILL-023)."""
+async def _vendor_chat(request, consumer_id, services, lease, *, idempotency_key, after_commit):
+    """One request on a hosted vendor. The attempt commits before the call (BILL-023).
+
+    `lease` holds one of the vendor's slots. It is released when the request
+    ends; before a dispatch, the breaker's probe is given back too.
+    """
     from ..supply.vendors import dispatch
     from .limits import CapExceeded
 
-    svc, vendors = services.requests, services.vendors
+    svc, vendors, offer = services.requests, services.vendors, lease.offer
     messages = [m.model_dump() for m in request.messages]
     request_id = str(uuid.uuid4())
-    admitted = svc.admit(request_id=request_id, account_id=consumer_id, messages=messages,
-                         max_tokens=request.max_tokens, rates=offer.rates,
-                         idempotency_key=idempotency_key, body=request.model_dump())
-    if isinstance(admitted, Refused):
-        return error_response(admitted.status, admitted.code, admitted.message,
-                              admitted.request_id, admitted.receipt)
-    svc.wallet.describe(request_id, route_name=offer.display_name, model=request.model)
+    dispatched = False
     try:
-        attempt_no = vendors.limits.admit_vendor_attempt(request_id, offer.vendor_id, admitted.hold, mode=svc.mode)
-    except CapExceeded as exc:
-        svc.on_failure(admitted, "vendor_cap_reached")
-        return error_response(503, "vendor_cap_reached", str(exc), request_id)
+        admitted = svc.admit(request_id=request_id, account_id=consumer_id, messages=messages,
+                             max_tokens=request.max_tokens, rates=offer.rates,
+                             idempotency_key=idempotency_key, body=request.model_dump())
+        if isinstance(admitted, Refused):
+            return error_response(admitted.status, admitted.code, admitted.message,
+                                  admitted.request_id, admitted.receipt)
+        svc.wallet.describe(request_id, route_name=offer.display_name, model=request.model)
+        try:
+            attempt_no = vendors.limits.admit_vendor_attempt(request_id, offer.vendor_id, admitted.hold,
+                                                             mode=svc.mode)
+        except CapExceeded as exc:
+            svc.on_failure(admitted, "vendor_cap_reached")
+            return error_response(503, "vendor_cap_reached", str(exc), request_id)
 
-    queue, run = dispatch.start(request_id=request_id, offer=offer, attempt_no=attempt_no, messages=messages,
-                                max_tokens=request.max_tokens, temperature=request.temperature,
-                                stream=request.stream, wallet=svc.wallet, breaker=vendors.breaker)
-    route = _VendorRoute(offer, run, vendors)
-    if request.stream:
-        return await _stream(request, request_id, admitted, route, queue, route, svc, after_commit)
-    return await _collect(request, request_id, admitted, route, queue, route, svc, after_commit)
+        queue, run = dispatch.start(request_id=request_id, offer=offer, attempt_no=attempt_no, messages=messages,
+                                    max_tokens=request.max_tokens, temperature=request.temperature,
+                                    stream=request.stream, wallet=svc.wallet, breaker=vendors.breaker,
+                                    on_end=lease.release)  # the slot is taken until the call has ended
+        dispatched = True
+        route = _VendorRoute(offer, run, vendors)
+        if request.stream:
+            # Design §8.5: hold the SSE headers until the vendor's first event, up to
+            # SSE_HEADER_WAIT, so a rejection before any output is a normal HTTP error.
+            first = await _first_event(queue, SSE_HEADER_WAIT)
+            if isinstance(first, InferenceError) and first.error == "vendor_rejected":
+                outcome = _failed(svc, admitted, first.error, route)
+                _safe(after_commit, outcome, route, admitted)
+                return error_response(503, "vendor_rejected",
+                                      "The hosted vendor refused the request. You were not charged.", request_id)
+            if first is not None:
+                queue = _Prefixed(first, queue)
+            return await _stream(request, request_id, admitted, route, queue, route, svc, after_commit)
+        return await _collect(request, request_id, admitted, route, queue, route, svc, after_commit)
+    finally:
+        if not dispatched:
+            lease.cancel_probe()
+            lease.release()
+
+
+async def _first_event(queue, wait: float):
+    """The first frame within `wait` seconds, or None (then the stream starts without it)."""
+    try:
+        return await asyncio.wait_for(queue.get(), timeout=wait)
+    except asyncio.TimeoutError:
+        return None
+
+
+class _Prefixed:
+    """A queue whose first `get` returns a frame that was already read."""
+
+    def __init__(self, first, queue):
+        self._first, self._queue = first, queue
+
+    async def get(self):
+        if self._first is not None:
+            first, self._first = self._first, None
+            return first
+        return await self._queue.get()
 
 
 class _VendorRoute:
@@ -245,6 +289,13 @@ class _VendorRoute:
 
     def possible_cost(self) -> bool:
         return self.run.rejected_status is None
+
+    def record_possible_cost(self, svc, request_id: str) -> None:
+        """The client left a vendor stream: the vendor may bill for work past what was
+        charged, so the attempt gets a reconciliation item (BILL-023)."""
+        if self.possible_cost():
+            svc.wallet.add_reconciliation_item(request_id, reason="client_disconnected_vendor_stream",
+                                               attempt_no=self.run.attempt_no)
 
 
 def _safe(after_commit, *args):
@@ -358,6 +409,8 @@ async def _stream(request, request_id, admitted, provider, queue, hub, svc, afte
         except BaseException:
             if outcome is None:  # the client left mid-stream (BILL-019)
                 outcome = svc.on_client_gone(admitted, delivered, provider=_principal(provider))
+                if isinstance(provider, _VendorRoute):
+                    provider.record_possible_cost(svc, request_id)
             raise
         finally:
             await hub.cancel(request_id)

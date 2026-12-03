@@ -19,7 +19,7 @@ A hosted vendor is a company with an OpenAI-compatible inference API, such as De
        --route ie/deepseek-v4.1-flash=deepseek-ai/DeepSeek-V4.1-Flash:0.20:0.60:0.006
    ```
 
-   The vendor starts unapproved. A change to an existing vendor also makes it unapproved.
+   The vendor starts unapproved. A change to an existing vendor also makes it unapproved. A new route or a changed route also makes the vendor unapproved and clears its contract result. Run steps 3 and 4 again after each route change.
 3. Run the contract check. It makes one JSON call and one streaming call per route, with `max_tokens=8`. Each call must return usage.
 
    ```

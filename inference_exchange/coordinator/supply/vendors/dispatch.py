@@ -32,24 +32,32 @@ class VendorRun:
     possible_cost: bool = False
     usage_missing: bool = False
     task: asyncio.Task | None = field(default=None, repr=False)
+    on_end: object = field(default=None, repr=False)  # runs once the vendor call has ended
 
     def cancel(self) -> None:
         if self.task is not None and not self.task.done():
             self.task.cancel()
 
 
+def _count(value) -> int:
+    """A token count, or -1 so that pricing.parse_usage rejects it. `True` is an int in Python."""
+    return value if isinstance(value, int) and not isinstance(value, bool) else -1
+
+
 def _usage_frame(request_id: str, usage: dict) -> InferenceDone:
     details = usage.get("prompt_tokens_details") or {}
+    cached = details.get("cached_tokens", usage.get("cached_tokens", 0))
     return InferenceDone(
         request_id=request_id,
-        input_tokens=usage.get("prompt_tokens") if isinstance(usage.get("prompt_tokens"), int) else -1,
-        tokens_generated=usage.get("completion_tokens") if isinstance(usage.get("completion_tokens"), int) else -1,
-        cached_tokens=details.get("cached_tokens") or usage.get("cached_tokens") or 0,
+        input_tokens=_count(usage.get("prompt_tokens")),
+        tokens_generated=_count(usage.get("completion_tokens")),
+        cached_tokens=0 if cached is None else _count(cached),
     )
 
 
 def start(*, request_id: str, offer, attempt_no: int, messages: list[dict], max_tokens: int,
-          temperature: float, stream: bool, wallet, breaker) -> tuple[asyncio.Queue, VendorRun]:
+          temperature: float, stream: bool, wallet, breaker, on_end=None) -> tuple[asyncio.Queue, VendorRun]:
+    """Start the attempt. `on_end` runs once when the vendor call ends, however it ends."""
     queue: asyncio.Queue = asyncio.Queue(maxsize=2048)
     run = VendorRun(vendor_id=offer.vendor_id, attempt_no=attempt_no)
 
@@ -95,5 +103,8 @@ def start(*, request_id: str, offer, attempt_no: int, messages: list[dict], max_
             logger.error(f"[{request_id[:8]}] vendor {offer.vendor_id} attempt failed: {type(exc).__name__}")
             await queue.put(InferenceError(request_id=request_id, error="vendor_transport_error"))
 
+    run.on_end = on_end
     run.task = asyncio.ensure_future(go())
+    if on_end is not None:
+        run.task.add_done_callback(lambda _t: on_end())
     return queue, run

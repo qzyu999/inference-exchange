@@ -26,6 +26,11 @@ MUTATIONS = [
     ("no cap check",
      "  /\\ Spent + Pending + Hold <= Cap\n", "",
      "CapNeverExceeded"),
+    ("an interrupted call counts only the customer charge",
+     "  /\\ state' = [state EXCEPT ![r] = \"unreconciled\"]\n  /\\ UNCHANGED <<exposure, owed>>",
+     "  /\\ state' = [state EXCEPT ![r] = \"unreconciled\"]\n  /\\ exposure' = [exposure EXCEPT ![r] = 0]\n"
+     "  /\\ UNCHANGED owed",
+     "WorstCaseWithinCap"),
 ]
 
 

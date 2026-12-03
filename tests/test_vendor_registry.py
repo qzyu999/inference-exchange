@@ -26,6 +26,9 @@ def db(request):
     schemas.drop()
 
 
+MODEL_ID = "ie/deepseek-v4.1-flash"
+
+
 def add_vendor(reg, vendor_id="deepinfra", *, approved=True, contract=True):
     reg.upsert_vendor(vendor_id, display_name="DeepInfra", base_url="https://example.invalid/v1",
                       secret_env=f"IE_VENDOR_{vendor_id.upper()}_KEY")
@@ -165,3 +168,29 @@ def test_absorbed_cost_cap_is_platform_wide(db):
     assert limits.absorb(600, mode="test") and limits.absorb(400, mode="test")
     assert not limits.absorb(1, mode="test")
     assert limits.absorbed_today("test") == 1000
+
+
+# --- #343 review --------------------------------------------------------------------
+
+def test_343_a_route_change_withdraws_approval_until_a_new_contract_pass(db, monkeypatch):
+    reg = VendorRegistry(db)
+    add_vendor(reg)
+    monkeypatch.setenv("IE_VENDOR_DEEPINFRA_KEY", "k")
+    assert [o.model for o in reg.offers()] == [MODEL_ID]
+    reg.add_route("deepinfra", model="m2", vendor_model="v/m2", price_input="1", price_output="2")
+    assert reg.offers() == []  # nothing is offered until the vendor passes again
+    reg.approve("deepinfra", approved=True)
+    reg.record_contract_pass("deepinfra")
+    assert sorted(o.model for o in reg.offers()) == sorted([MODEL_ID, "m2"])
+    reg.add_route("deepinfra", model=MODEL_ID, vendor_model="other/checkpoint", precision="fp8",
+                  price_input="0.2", price_output="0.6", price_cache="0.006")
+    assert reg.offers() == []  # a changed vendor model is a new route too
+
+
+def test_343_an_unchanged_route_keeps_approval(db, monkeypatch):
+    reg = VendorRegistry(db)
+    add_vendor(reg)
+    monkeypatch.setenv("IE_VENDOR_DEEPINFRA_KEY", "k")
+    reg.add_route("deepinfra", model=MODEL_ID, vendor_model="deepseek-ai/DeepSeek-V4.1-Flash",
+                  precision="fp8", price_input="0.2", price_output="0.6", price_cache="0.006")
+    assert [o.model for o in reg.offers()] == [MODEL_ID]  # re-adding the same route is not a change

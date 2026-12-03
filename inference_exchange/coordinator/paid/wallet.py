@@ -344,6 +344,15 @@ class Wallet:
                     (request_id, reason[:200], attempt_no, time.time()))
             return True
 
+    def add_reconciliation_item(self, request_id: str, *, reason: str, attempt_no: int | None = None) -> None:
+        """Record a possible upstream cost on a request that already ended, e.g. a charged
+        interruption whose vendor may bill more than the customer paid (BILL-023)."""
+        with self._tx():
+            self._conn.execute(
+                "INSERT INTO reconciliation_items (request_id, reason, attempt_no, created_at) "
+                "VALUES (%s, %s, %s, %s) ON CONFLICT (request_id) DO NOTHING",
+                (request_id, reason[:200], attempt_no, time.time()))
+
     # --- upstream attempts (BILL-023) --------------------------------------------
 
     def begin_attempt(self, request_id: str, *, supply: str, route_id: str, hold_micro: int | None = None) -> int:

@@ -51,6 +51,21 @@ Finish(r, cost) ==
   /\ exposure' = [exposure EXCEPT ![r] = 0]
   /\ owed' = [owed EXCEPT ![r] = cost]
 
+\* The client leaves mid-stream (#343). The customer pays the delivered lower
+\* bound, but the vendor may bill up to the hold. Until reconciliation, the
+\* request keeps its full hold as exposure (an open reconciliation item).
+Interrupt(r) ==
+  /\ state[r] = "called"
+  /\ state' = [state EXCEPT ![r] = "unreconciled"]
+  /\ UNCHANGED <<exposure, owed>>
+
+\* Reconciliation finds what the vendor billed for the interrupted call.
+Reconcile(r, cost) ==
+  /\ state[r] = "unreconciled"
+  /\ state' = [state EXCEPT ![r] = "done"]
+  /\ exposure' = [exposure EXCEPT ![r] = 0]
+  /\ owed' = [owed EXCEPT ![r] = cost]
+
 \* Rejected before the call: no vendor cost.
 Drop(r) ==
   /\ state[r] = "admitted"
@@ -59,13 +74,13 @@ Drop(r) ==
   /\ UNCHANGED owed
 
 Next == \E r \in Requests :
-          \/ Admit(r) \/ Call(r) \/ Drop(r)
-          \/ \E c \in 0..Hold : Finish(r, c)
+          \/ Admit(r) \/ Call(r) \/ Drop(r) \/ Interrupt(r)
+          \/ \E c \in 0..Hold : Finish(r, c) \/ Reconcile(r, c)
 
 Spec == Init /\ [][Next]_vars
 
 TypeOK ==
-  /\ state \in [Requests -> {"new", "admitted", "called", "done"}]
+  /\ state \in [Requests -> {"new", "admitted", "called", "unreconciled", "done"}]
   /\ exposure \in [Requests -> 0..Hold]
   /\ owed \in [Requests -> 0..Hold]
 
@@ -73,5 +88,6 @@ TypeOK ==
 CapNeverExceeded == Spent + Pending <= Cap
 \* The worst case: every call in flight is billed in full.
 WorstCaseWithinCap ==
-  Spent + SumF([r \in Requests |-> IF state[r] \in {"admitted", "called"} THEN Hold ELSE 0], Requests) <= Cap
+  Spent + SumF([r \in Requests |-> IF state[r] \in {"admitted", "called", "unreconciled"} THEN Hold ELSE 0],
+               Requests) <= Cap
 =============================================================================

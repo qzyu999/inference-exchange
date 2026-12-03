@@ -44,6 +44,17 @@ class Breaker:
             if status in (429, 503) or s["fails"] >= self.failures or s["open_until"]:
                 s["open_until"] = self.clock() + self.cooldown
 
+    def is_half_open(self, vendor_id: str) -> bool:
+        """The cooldown is over and the next `allow` would take the probe."""
+        with self._lock:
+            s = self._s(vendor_id)
+            return s["open_until"] != 0.0 and self.clock() >= s["open_until"] and not s["probing"]
+
+    def cancel_probe(self, vendor_id: str) -> None:
+        """The probe was taken but no call was made: the next request may probe."""
+        with self._lock:
+            self._s(vendor_id)["probing"] = False
+
     def allow_peek(self, vendor_id: str) -> bool:
         """Whether `allow` would pass, without taking the probe."""
         with self._lock:

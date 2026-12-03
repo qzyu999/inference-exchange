@@ -78,10 +78,11 @@ class Limits:
         """Worst-case cost owed to the vendor today: charges, plus the full hold of
         every attempt that is in flight or has an unresolved possible cost."""
         row = self._q(
+            # An open item comes first: a charged interruption may still cost up to its hold.
             """SELECT COALESCE(SUM(CASE
+                     WHEN i.status = 'open' THEN a.hold_micro
                      WHEN r.phase = 'charged' THEN r.charge_micro
                      WHEN r.phase = 'held' THEN a.hold_micro
-                     WHEN i.status = 'open' THEN a.hold_micro
                      ELSE 0 END), 0) AS exposure
                FROM attempts a
                JOIN paid_requests r ON r.request_id = a.request_id

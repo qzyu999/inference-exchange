@@ -243,7 +243,7 @@ Note: Matching each item to the vendor's usage export is the reconciler (slice 8
 
 - Principle: P7
 - Status: implemented
-- Verified by: tests/test_vendor_registry.py::test_attempt_is_recorded_before_the_call_and_unresolved_ones_are_reconciled, tests/test_vendor_registry.py::test_a_fallback_is_a_new_attempt_never_a_replay, tests/test_vendor_route_e2e.py::test_a_vendor_timeout_is_free_to_the_customer_and_tracked_as_possible_cost, tests/test_vendor_route_e2e.py::test_a_vendor_429_is_free_and_leaves_no_cost_item, tests/test_vendor_route_e2e.py::test_a_dropped_vendor_stream_is_free_and_tracked
+- Verified by: tests/test_vendor_registry.py::test_attempt_is_recorded_before_the_call_and_unresolved_ones_are_reconciled, tests/test_vendor_registry.py::test_a_fallback_is_a_new_attempt_never_a_replay, tests/test_vendor_route_e2e.py::test_a_vendor_timeout_is_free_to_the_customer_and_tracked_as_possible_cost, tests/test_vendor_route_e2e.py::test_a_vendor_429_is_free_and_leaves_no_cost_item, tests/test_vendor_route_e2e.py::test_a_dropped_vendor_stream_is_free_and_tracked, tests/test_vendor_route_e2e.py::test_343_client_disconnect_on_a_vendor_stream_records_the_possible_vendor_cost, tests/test_vendor_usage_frame.py::test_a_non_integer_token_count_becomes_invalid_usage
 - Issue: #313
 
 ### BILL-024: Limits are settings
@@ -256,7 +256,7 @@ Note: The vendor cap is enforced on every vendor call and modelled by `formal/pa
 
 - Principle: P7
 - Status: partial
-- Verified by: tests/test_vendor_registry.py::test_limits_have_alpha_defaults_and_every_change_is_audited, tests/test_vendor_registry.py::test_vendor_cap_counts_pending_exposure, tests/test_vendor_registry.py::test_vendor_cap_holds_under_concurrency, tests/test_vendor_registry.py::test_absorbed_cost_cap_is_platform_wide, tests/test_vendor_route_e2e.py::test_the_vendor_daily_cap_refuses_before_any_hold_or_call, tests/test_vendor_route_e2e.py::test_admin_can_read_and_change_limits_with_an_audit_row
+- Verified by: tests/test_vendor_registry.py::test_limits_have_alpha_defaults_and_every_change_is_audited, tests/test_vendor_registry.py::test_vendor_cap_counts_pending_exposure, tests/test_vendor_registry.py::test_vendor_cap_holds_under_concurrency, tests/test_vendor_registry.py::test_absorbed_cost_cap_is_platform_wide, tests/test_vendor_route_e2e.py::test_the_vendor_daily_cap_refuses_before_any_hold_or_call, tests/test_vendor_route_e2e.py::test_admin_can_read_and_change_limits_with_an_audit_row, tests/test_vendor_route_e2e.py::test_343_vendor_concurrency_limit_is_enforced
 - Issue: #297
 
 ### BILL-025: Live and test money never mix

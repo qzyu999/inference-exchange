@@ -178,3 +178,61 @@ def test_admin_vendor_view_never_shows_the_key(coord, vendor):
     r = httpx.get(f"{coord.base}/v1/admin/vendors")
     assert r.status_code == 200
     assert r.json()["vendors"][0]["key_present"] is True and vendor.key not in r.text
+
+
+# --- #343 review --------------------------------------------------------------------
+
+def test_343_vendor_concurrency_limit_is_enforced(coord, vendor):
+    """No more calls in flight than the vendor's max_concurrent."""
+    reg = VendorRegistry(wallet(coord))
+    reg.upsert_vendor("mock", display_name="Mock Vendor", base_url=vendor.base_url,
+                      secret_env="IE_VENDOR_MOCK_KEY", timeout_seconds=5.0, max_concurrent=1)
+    reg.approve("mock", approved=True)
+    reg.record_contract_pass("mock")
+    vendor.behavior = "slow"
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(3) as pool:
+        codes = list(pool.map(lambda _: chat(coord).status_code, range(3)))
+    calls = sorted(c["at"] for c in vendor.calls)
+    assert codes.count(200) >= 1 and set(codes) <= {200, 429, 503}
+    assert all(b - a >= 0.9 for a, b in zip(calls, calls[1:]))  # never two at once (each takes 1 s)
+
+
+def test_343_half_open_probe_is_released_when_no_attempt_is_dispatched(coord, vendor):
+    breaker = coord.services.vendors.breaker
+    breaker.failure("mock", status=429)
+    breaker._state["mock"]["open_until"] = breaker.clock() - 1  # cooldown over
+    Limits(wallet(coord)).set("vendor_daily_micro", "test", 50, actor="test")  # refused before dispatch
+    assert chat(coord).status_code == 503
+    Limits(wallet(coord)).set("vendor_daily_micro", "test", 10_000_000, actor="test")
+    r = chat(coord)
+    assert r.status_code == 200, r.text  # the probe was given back, so the vendor is eligible again
+
+
+def test_343_early_vendor_rejection_on_a_stream_is_a_normal_http_error(coord, vendor):
+    vendor.behavior = "http_429"
+    r = chat(coord, stream=True)
+    assert r.status_code == 503 and r.json()["error"]["code"] == "vendor_rejected"
+    assert wallet(coord).charges() == 0
+
+
+def test_343_client_disconnect_on_a_vendor_stream_records_the_possible_vendor_cost(coord, vendor):
+    import time
+    vendor.behavior = "slow"
+    with httpx.stream("POST", f"{coord.base}/v1/chat/completions", headers=coord.headers, timeout=30,
+                      json={"model": MODEL, "messages": [{"role": "user", "content": "hi"}], "stream": True,
+                            "max_tokens": 200, "ocip_min_confidence": "open", "ocip_allow_external": True}) as r:
+        rid = r.headers["x-ie-request-id"]
+        for line in r.iter_lines():
+            if '"content"' in line:
+                break  # the client leaves after the first token
+    deadline = time.time() + 10
+    while time.time() < deadline and wallet(coord).request_state(rid) == "held":
+        time.sleep(0.1)
+    items = [i for i in wallet(coord).reconciliation_items() if i["request_id"] == rid]
+    assert wallet(coord).receipt(rid)["phase"] == "charged"  # the delivered lower bound (BILL-019)
+    assert len(items) == 1 and items[0]["status"] == "open"  # the vendor may bill more (BILL-023)
+    hold = wallet(coord).receipt(rid)["hold_micro"]
+    assert hold > wallet(coord).receipt(rid)["charge_micro"]
+    with wallet(coord)._tx():  # the daily cap counts the full hold, not the customer charge
+        assert Limits(wallet(coord)).vendor_exposure("mock", "test") == hold
