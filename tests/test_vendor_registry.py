@@ -194,3 +194,52 @@ def test_343_an_unchanged_route_keeps_approval(db, monkeypatch):
     reg.add_route("deepinfra", model=MODEL_ID, vendor_model="deepseek-ai/DeepSeek-V4.1-Flash",
                   precision="fp8", price_input="0.2", price_output="0.6", price_cache="0.006")
     assert [o.model for o in reg.offers()] == [MODEL_ID]  # re-adding the same route is not a change
+
+
+# --- Slice 8: the absorbed-cost cap on vendor attempts (BILL-024, VendorCap.tla) ---------
+
+def _vendor_request(db, limits, rid, hold=1000):
+    db.reserve(rid, "acct", hold, mode="test")
+    return limits.admit_vendor_attempt(rid, "deepinfra", hold, mode="test")
+
+
+def test_absorbed_cap_counts_calls_in_flight_at_admission(db):
+    """AbsorbedWithinCap: absorbed + what in-flight calls may still cost IE + this hold <= cap."""
+    from inference_exchange.coordinator.paid.limits import CapExceeded
+    limits = Limits(db)
+    db.open_account("acct", mode="test")
+    db.grant_sponsored("acct", 100_000, key="g", mode="test")
+    limits.set("absorbed_daily_micro", "test", 2500, actor="t")
+    _vendor_request(db, limits, "r1")
+    _vendor_request(db, limits, "r2")
+    with pytest.raises(CapExceeded) as exc:
+        _vendor_request(db, limits, "r3")  # 2000 in flight + 1000 > 2500
+    assert exc.value.limit == "absorbed_daily_micro"
+
+
+def test_an_interruption_keeps_hold_minus_charge_as_absorbed_exposure(db):
+    limits = Limits(db)
+    db.open_account("acct", mode="test")
+    db.grant_sponsored("acct", 100_000, key="g", mode="test")
+    _vendor_request(db, limits, "r1")
+    db.settle("r1", 300)  # the client left: it paid the delivered lower bound
+    db.add_reconciliation_item("r1", reason="client_disconnected_vendor_stream", attempt_no=1)
+    with db._tx():
+        assert limits.absorbed_pending("test") == 700
+
+
+def test_reconciling_an_item_records_the_real_absorbed_cost_once(db):
+    from inference_exchange.coordinator.paid.reconcile import Reconciler
+    limits = Limits(db)
+    db.open_account("acct", mode="test")
+    db.grant_sponsored("acct", 100_000, key="g", mode="test")
+    _vendor_request(db, limits, "r1")
+    db.settle("r1", 300)
+    db.add_reconciliation_item("r1", reason="client_disconnected_vendor_stream", attempt_no=1)
+    rec = Reconciler(db)
+    assert rec.resolve_vendor_cost("r1", vendor_cost_micro=800, actor="ops") is True
+    assert rec.resolve_vendor_cost("r1", vendor_cost_micro=800, actor="ops") is False  # once
+    assert limits.absorbed_today("test") == 500  # 800 billed - 300 charged
+    with db._tx():
+        assert limits.absorbed_pending("test") == 0
+        assert limits.vendor_exposure("deepinfra", "test") == 800  # the real cost replaces the hold

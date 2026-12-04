@@ -20,17 +20,23 @@ MUTATIONS = [
      "  /\\ Spent + Pending + Hold <= Cap\n", "  /\\ Spent + Hold <= Cap\n",
      "WorstCaseWithinCap"),
     ("exposure recorded after the call, not at admission",
-     "  /\\ exposure' = [exposure EXCEPT ![r] = Hold]\n  /\\ UNCHANGED owed",
-     "  /\\ UNCHANGED <<exposure, owed>>",
+     "  /\\ exposure' = [exposure EXCEPT ![r] = Hold]\n  /\\ UNCHANGED <<owed, paid, absorbed>>",
+     "  /\\ UNCHANGED <<exposure, owed, paid, absorbed>>",
      "WorstCaseWithinCap"),
     ("no cap check",
      "  /\\ Spent + Pending + Hold <= Cap\n", "",
      "CapNeverExceeded"),
     ("an interrupted call counts only the customer charge",
-     "  /\\ state' = [state EXCEPT ![r] = \"unreconciled\"]\n  /\\ UNCHANGED <<exposure, owed>>",
-     "  /\\ state' = [state EXCEPT ![r] = \"unreconciled\"]\n  /\\ exposure' = [exposure EXCEPT ![r] = 0]\n"
-     "  /\\ UNCHANGED owed",
+     "  /\\ paid' = [paid EXCEPT ![r] = pay]\n  /\\ UNCHANGED <<exposure, owed, absorbed>>",
+     "  /\\ paid' = [paid EXCEPT ![r] = pay]\n  /\\ exposure' = [exposure EXCEPT ![r] = 0]\n"
+     "  /\\ UNCHANGED <<owed, absorbed>>",
      "WorstCaseWithinCap"),
+    ("no absorbed-cost check at admission (BILL-024)",
+     "  /\\ absorbed + AbsPending + Hold <= ACap\n", "",
+     "AbsorbedWithinCap"),
+    ("absorbed check ignores calls in flight",
+     "  /\\ absorbed + AbsPending + Hold <= ACap\n", "  /\\ absorbed + Hold <= ACap\n",
+     "AbsorbedWithinCap"),
 ]
 
 
